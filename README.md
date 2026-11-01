@@ -6,7 +6,7 @@ The MVP is an offline Python research pipeline for nine established US sector ET
 
 ## Status
 
-STR-000 received conditional design approval. STR-001 incorporates the requested revisions and has received preliminary review; this branch is being submitted for independent review before any merge. STR-002's proposed scope is acceptable to the owner, but implementation requires STR-001 to pass review and be merged, followed by explicit authorization for Claude on a separate feature branch. No application is implemented, no final holdout has been evaluated, and no merge is authorized by these documents.
+STR-000 received conditional design approval. STR-001 incorporates the requested revisions, passed review, and is merged into `main`. STR-002 is implemented on a dedicated feature branch under explicit owner authorization and awaits Codex's independent review and owner-approved merge. STR-002 only scaffolds the Python package and offline development checks; no data download, factor, model, or backtest logic is implemented, and no final holdout has been evaluated.
 
 ## Design and workflow
 
@@ -19,10 +19,29 @@ STR-000 received conditional design approval. STR-001 incorporates the requested
 - [Research risks and limitations](docs/risks.md)
 - [Decision record](docs/decisions/ADR-001-research-design.md)
 - [Implementation backlog](docs/tickets/README.md)
-- [STR-002: proposed Claude scaffold ticket](docs/tickets/STR-002.md)
+- [STR-002: Python package and offline checks ticket](docs/tickets/STR-002.md)
 
 [AGENTS.md](AGENTS.md) defines shared authority and engineering rules. [CLAUDE.md](CLAUDE.md) defines the application implementer's workflow. Codex owns architecture documentation and independent implementation review; Claude Code owns STR-002 onward application implementation. The owner approves scope, research decisions, and merges.
 
 ## Reproduction
 
-Installation and execution commands will be supplied by STR-002 and STR-011 after review. No scaffold commands or results are claimed here. Data snapshots and generated artifacts will be local and ignored by Git; committed synthetic fixtures will support offline verification.
+### Setup
+
+Requires Python 3.12 and [uv](https://docs.astral.sh/uv/).
+
+```
+uv sync --locked
+```
+
+Initial synchronization may fetch packages from PyPI; the checks below perform no network I/O.
+
+### Offline checks
+
+```
+uv run --locked python -c "import strata; print(strata.__file__)"
+uv run --locked ruff check .
+uv run --locked ruff format --check .
+uv run --locked pytest
+```
+
+Data download, factor/label computation, model fitting, and backtesting commands are not implemented yet. Data snapshots and generated artifacts will be local and ignored by Git; committed synthetic fixtures support offline verification.

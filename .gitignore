@@ -1,0 +1,35 @@
+# Python bytecode and caches
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+
+# Build output
+build/
+dist/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Tooling caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Local frozen data snapshots and generated artifacts (not committed fixtures)
+/data/
+/artifacts/
+
+# Secrets and local environment files
+.env
+.env.*
+*.pem
+*.key
+
+# Editor and OS local files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
