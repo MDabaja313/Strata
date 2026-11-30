@@ -64,7 +64,12 @@ def _build_parser() -> argparse.ArgumentParser:
     verify.add_argument(
         "--no-revalidate",
         action="store_true",
-        help="Check hashes only, without re-running contract validation.",
+        help="Check integrity only, without re-running contract validation.",
+    )
+    verify.add_argument(
+        "--require-content-binding",
+        action="store_true",
+        help="Reject legacy format 1 snapshots, whose identity does not bind contents.",
     )
 
     inspect = subparsers.add_parser(
@@ -95,37 +100,67 @@ def _run_acquire(args: argparse.Namespace) -> int:
     snapshot = data.acquire_snapshot(args.root, request)
     print(f"snapshot_id: {snapshot.snapshot_id}")
     print(f"path: {snapshot.path}")
-    print(f"validation: {snapshot.status}")
+    print(f"outcome: {snapshot.status}")
     coverage = snapshot.manifest["coverage"]
-    for ticker, record in coverage["prices"].items():
+    for ticker, record in (coverage["prices"] or {}).items():
         print(
             f"  {ticker:<5} sessions={record['sessions']:<6} "
             f"first={record['first_session']} last={record['last_session']}"
         )
     rf = coverage["risk_free"]
-    print(
-        f"  {'RF':<5} sessions={rf['sessions']:<6} "
-        f"first={rf['first_session']} last={rf['last_session']}"
-    )
-    if snapshot.status != "accepted":
-        for violation in snapshot.manifest["validation"]["violations"]:
-            print(f"  REJECTED: {violation}")
+    if rf is not None:
+        print(
+            f"  {'RF':<5} sessions={rf['sessions']:<6} "
+            f"first={rf['first_session']} last={rf['last_session']}"
+        )
+    if snapshot.status != data.OUTCOME_ACCEPTED:
+        failure = snapshot.failure or {}
+        print(f"  REJECTED at stage: {failure.get('stage')} ({failure.get('category')})")
+        if failure.get("rules"):
+            print(f"  violated rules: {', '.join(failure['rules'])}")
+        if failure.get("keys"):
+            print(f"  offending keys: {', '.join(failure['keys'][:10])}")
+        for violation in failure.get("violations", []):
+            print(f"  {violation}")
+        if not failure.get("violations"):
+            print(f"  {failure.get('message')}")
+        print(f"  evidence preserved in: {snapshot.path}")
         return 1
     return 0
 
 
 def _run_verify(args: argparse.Namespace) -> int:
-    snapshot = data.open_snapshot(args.snapshot, revalidate=not args.no_revalidate)
+    snapshot = data.open_snapshot(
+        args.snapshot,
+        revalidate=not args.no_revalidate,
+        require_content_binding=args.require_content_binding,
+    )
+    version = data.snapshot_format(snapshot.manifest)
     print(f"snapshot_id: {snapshot.snapshot_id}")
-    print(f"validation: {snapshot.status}")
-    print(f"price rows: {len(snapshot.prices)}")
-    print(f"risk-free rows: {len(snapshot.risk_free)}")
-    print("integrity: all recorded hashes match")
+    print(f"identity format: {version}")
+    print(f"outcome: {snapshot.status}")
+    print(f"price rows: {'-' if snapshot.prices is None else len(snapshot.prices)}")
+    print(f"risk-free rows: {'-' if snapshot.risk_free is None else len(snapshot.risk_free)}")
+    if version >= data.SNAPSHOT_FORMAT_VERSION:
+        print(
+            "integrity: manifest digest, file hashes and sizes, and content-bound identity verified"
+        )
+    else:
+        print("integrity: recorded file hashes and legacy body digest verified")
+        print(
+            "warning: format 1 identity does not bind payload contents; re-acquire for "
+            "a content-bound snapshot"
+        )
+    if snapshot.failure is not None:
+        print(f"failure stage: {snapshot.failure.get('stage')}")
     return 0
 
 
 def _run_inspect_actions(args: argparse.Namespace) -> int:
     snapshot = data.open_snapshot(args.snapshot, revalidate=False)
+    if snapshot.prices is None:
+        print("this attempt stored no normalized price table; nothing to inspect")
+        return 1
     report = data.inspect_corporate_actions(snapshot.prices)
     if args.ticker:
         report = report[report["ticker"] == args.ticker]

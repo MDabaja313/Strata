@@ -129,6 +129,7 @@ snapshot_request = data.AcquisitionRequest(
 )
 snapshot = data.write_snapshot(
     snapshot_root,
+    request=snapshot_request,
     prices_download=data.RawPriceDownload(
         frame=provider,
         request=snapshot_request,
@@ -140,10 +141,33 @@ snapshot = data.write_snapshot(
     rf_download=data.RawRiskFreeDownload(
         content=rf_archive_bytes,
         url=data.RF_SOURCE_URL,
-        member_name="F-F_Research_Data_Factors_daily.CSV",
         retrieved_at=pd.Timestamp("2026-11-30 00:00:01", tz="UTC"),
     ),
     calendar=calendar,
+    normalized_prices=data.drop_provider_absent_sessions(
+        data.normalize_prices(
+            data.RawPriceDownload(
+                frame=provider,
+                request=snapshot_request,
+                options=dict(data.YFINANCE_DOWNLOAD_OPTIONS),
+                library="yfinance",
+                library_version="offline-probe",
+                retrieved_at=pd.Timestamp("2026-11-30 00:00:00", tz="UTC"),
+            ),
+            snapshot_id="pending",
+        )
+    ),
+    normalized_risk_free=data.restrict_sessions(
+        data.normalize_risk_free(
+            data.RawRiskFreeDownload(
+                content=rf_archive_bytes,
+                url=data.RF_SOURCE_URL,
+                retrieved_at=pd.Timestamp("2026-11-30 00:00:01", tz="UTC"),
+            ),
+            snapshot_id="pending",
+        ).table,
+        snapshot_request.coverage,
+    ),
 )
 reopened = data.open_snapshot(snapshot.path)
 assert reopened.snapshot_id == snapshot.snapshot_id
@@ -179,7 +203,7 @@ def test_validation_runs_with_all_network_access_blocked():
 
 def test_snapshot_freeze_and_reopen_need_no_network():
     snapshot_id, status = _run()[6].split()
-    assert snapshot_id.startswith("20261130T000000Z-")
+    assert snapshot_id.startswith("20261130T000000Z-v2-")
     assert status == "accepted"
 
 

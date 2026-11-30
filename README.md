@@ -73,7 +73,34 @@ normalized/daily_rf.parquet            the daily_rf contract table
 normalized/calendar.parquet            the pinned XNYS calendar
 ```
 
-A snapshot is never overwritten: a repeat acquisition records a new vintage, and the `snapshot_id` embeds both the retrieval instant and a digest of the manifest body, so editing a manifest or renaming a directory is detected. `verify` recomputes every recorded SHA-256 and re-runs contract validation. Inputs that fail validation are still written and recorded as `rejected`, so failures are preserved as evidence rather than discarded.
+A snapshot is never overwritten: a repeat acquisition records a new vintage. Payloads are staged, hashed, bound into the identity, and only then published atomically under the derived `snapshot_id`.
+
+### Snapshot identity and integrity (format 2)
+
+Identity and integrity are derived in one strictly linear pass, so nothing depends on anything computed after it:
+
+1. **Payload digests** — each stored payload is digested: the original risk-free bytes directly, and each table through a canonical CSV rendering. The two normalized digests exclude only the `snapshot_id` column, which is the one column whose value derives from these digests; every other column, and so every observation, is bound.
+2. **`content_digest`** — a digest of the canonical JSON of those per-payload digests.
+3. **`snapshot_id`** — `<retrieval instant>-v2-<16 hex>`, where the hex is a prefix of `identity_digest`, itself a digest of the format version, the retrieval instant, the source provenance (library, version, every provider option, source URL and column, request parameters, calendar identity) and `content_digest`. Two acquisitions whose retrieval metadata matches but whose contents differ therefore cannot share an identity.
+4. **`manifest_digest`** — a digest of the entire manifest except itself. Because the `files` block is inside it, every recorded SHA-256 **and byte size** is protected.
+
+`verify` checks these in order: manifest digest, then each file's SHA-256 and size, then the payload digests recomputed from the stored files, then the identity re-derived from provenance plus content. Each layer catches a different edit: changing a payload fails the file hash; changing a payload and its checksum record fails the manifest digest; doing both and re-digesting the manifest fails the content and identity digests, because the contents no longer yield the stored `snapshot_id`.
+
+This is reliable content binding and tamper detection, **not authentication**. An actor able to rewrite the whole directory — payloads, manifest and directory name together — can still produce a self-consistent snapshot. The digests are reproducible for a fixed environment, which is the standard `docs/architecture.md` declares, not a claim of stability across arbitrary pandas versions.
+
+**Backward compatibility.** Snapshots written before this scheme have no `snapshot_format` field and an id of the form `<instant>-<12 hex>`; they are treated as format 1. They remain readable and are still checked against their recorded file hashes and their legacy body digest, and verification never rewrites them — but their identity does not bind payload contents, and their legacy digest never covered the recorded checksums, so a format 1 snapshot cannot be trusted to detect a payload edit whose checksum record was updated to match. Re-acquire to obtain a content-bound snapshot, or pass `--require-content-binding` to reject format 1 outright.
+
+### Rejected attempts
+
+Acquisition evidence is preserved before anything can discard it. The provider table and the original source bytes are captured first; the archive is not even probed during the fetch, so a malformed payload still survives. If parsing, normalization, or validation then fails, the attempt is still frozen with that raw evidence plus a structured `failure` record naming the stage, the exception category, the violated rules, and the offending keys. `outcome` is `accepted` or `rejected`, and the three stages are kept distinct:
+
+| Stage | Meaning | Normalized tables |
+|---|---|---|
+| `acquisition` | the download itself failed or returned nothing | absent |
+| `source_schema` | the payload could not be parsed or normalized | absent |
+| `normalized_validation` | normalization succeeded; the data contracts rejected the result | present |
+
+A rejected attempt never fabricates a normalized table: its missing tables are absent from disk, absent from the manifest's `files`, and `None` when reopened, with `validation.status` recorded as `not_evaluated`. Rejected attempts get the same content-bound identity and verify offline like any other, and they never overwrite an existing vintage.
 
 ### Data use
 

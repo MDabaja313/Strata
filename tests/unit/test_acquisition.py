@@ -373,16 +373,24 @@ def test_archive_without_an_rf_column_fails_visibly(french_archive):
     assert excinfo.value.rules == {"provider_rf.unexpected_schema"}
 
 
-def test_unreadable_archive_fails_visibly():
+def test_download_preserves_a_malformed_payload_without_parsing_it():
+    """The fetch never inspects the bytes, so malformed evidence survives."""
+    download = data.download_risk_free(opener=lambda url: b"not a zip archive")
+    assert download.content == b"not a zip archive"
+    assert download.member_name is None
+    assert download.retrieved_at.tz is not None
+
+
+def test_unreadable_archive_fails_visibly_when_probed():
     with pytest.raises(data.DataContractError) as excinfo:
-        data.download_risk_free(opener=lambda url: b"not a zip archive")
+        data.risk_free_member_name(b"not a zip archive")
     assert excinfo.value.rules == {"provider_rf.unreadable_archive"}
 
 
-def test_archive_with_several_csv_members_fails_visibly(french_archive):
+def test_archive_with_several_csv_members_fails_visibly_when_probed(french_archive):
     content = french_archive(extra_members={"unexpected_second_file.CSV": "x\n"})
     with pytest.raises(data.DataContractError) as excinfo:
-        data.download_risk_free(opener=lambda url: content)
+        data.risk_free_member_name(content)
     assert excinfo.value.rules == {"provider_rf.unexpected_archive"}
 
 
@@ -390,9 +398,10 @@ def test_risk_free_download_records_its_source(french_archive):
     content = french_archive()
     download = data.download_risk_free(opener=lambda url: content)
     assert download.url == data.RF_SOURCE_URL
-    assert download.member_name == "F-F_Research_Data_Factors_daily.CSV"
     assert download.content == content  # original bytes preserved verbatim
     assert download.retrieved_at.tz is not None
+    # The member name is resolved lazily, when the archive is actually parsed.
+    assert data.risk_free_member_name(download.content) == ("F-F_Research_Data_Factors_daily.CSV")
 
 
 # --- corporate-action inspection -----------------------------------------

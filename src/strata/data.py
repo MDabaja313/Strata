@@ -25,7 +25,9 @@ import io
 import json
 import platform
 import re
+import shutil
 import urllib.request
+import uuid
 import zipfile
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -1229,8 +1231,10 @@ class RawRiskFreeDownload:
 
     content: bytes
     url: str
-    member_name: str
     retrieved_at: pd.Timestamp
+    # Resolved when the archive is probed; ``None`` until then, so the raw bytes of a
+    # malformed payload survive as acquisition evidence.
+    member_name: str | None = None
 
 
 def download_prices(
@@ -1293,6 +1297,10 @@ def download_risk_free(
 
     Uses the standard library rather than an extra dependency. Tests inject
     ``opener``; no unit test reaches the network.
+
+    This fetches bytes only and never inspects them, so a malformed payload is still
+    available as acquisition evidence. Probing the archive is
+    :func:`risk_free_member_name`, and parsing it is :func:`normalize_risk_free`.
     """
     if opener is None:
 
@@ -1306,16 +1314,16 @@ def download_risk_free(
 
     retrieved_at = _utc_now()
     content = opener(url)
-    member_name = _risk_free_member_name(content)
     return RawRiskFreeDownload(
         content=content,
         url=url,
-        member_name=member_name,
+        member_name=None,
         retrieved_at=retrieved_at,
     )
 
 
-def _risk_free_member_name(content: bytes) -> str:
+def risk_free_member_name(content: bytes) -> str:
+    """Return the single CSV member of a risk-free archive, failing visibly otherwise."""
     try:
         with zipfile.ZipFile(io.BytesIO(content)) as archive:
             names = [name for name in archive.namelist() if name.lower().endswith(".csv")]
@@ -1460,8 +1468,9 @@ def normalize_risk_free(download: RawRiskFreeDownload, *, snapshot_id: str) -> R
     form and are rejected by :func:`validate_daily_rf`. Nothing is dropped or
     substituted, so a missing rate can never become a zero rate.
     """
+    member = download.member_name or risk_free_member_name(download.content)
     with zipfile.ZipFile(io.BytesIO(download.content)) as archive:
-        raw_text = archive.read(download.member_name).decode("utf-8-sig", errors="strict")
+        raw_text = archive.read(member).decode("utf-8-sig", errors="strict")
 
     lines = raw_text.splitlines()
     header_index = next(
@@ -1480,7 +1489,7 @@ def normalize_risk_free(download: RawRiskFreeDownload, *, snapshot_id: str) -> R
                     table="provider_rf",
                     detail=(
                         f"no header row declaring a '{RF_SOURCE_COLUMN}' column was found "
-                        f"in archive member '{download.member_name}'"
+                        f"in archive member '{member}'"
                     ),
                 )
             ]
@@ -1646,6 +1655,9 @@ NORMALIZED_RISK_FREE_PATH = "normalized/daily_rf.parquet"
 NORMALIZED_CALENDAR_PATH = "normalized/calendar.parquet"
 MANIFEST_PATH = "manifest.json"
 
+# Files an accepted snapshot stores. Verification is driven by the manifest's own
+# file records rather than by this tuple, because a rejected attempt legitimately
+# stores only the raw evidence it managed to preserve.
 _SNAPSHOT_FILES: tuple[str, ...] = (
     RAW_PRICES_PATH,
     RAW_RISK_FREE_PATH,
@@ -1654,16 +1666,34 @@ _SNAPSHOT_FILES: tuple[str, ...] = (
     NORMALIZED_CALENDAR_PATH,
 )
 
+# Snapshot identity format. Format 2 binds the stored payload contents to the
+# identity; format 1 (absent marker) did not. The scheme is documented in README.md.
+SNAPSHOT_FORMAT_VERSION = 2
+SNAPSHOT_ID_DIGEST_CHARS = 16
+LEGACY_SNAPSHOT_ID_DIGEST_CHARS = 12
+_STAGING_PREFIX = ".staging-"
+
+OUTCOME_ACCEPTED = "accepted"
+OUTCOME_REJECTED = "rejected"
+
+# Failure stages, so an acquisition failure, a source-schema failure, and a
+# normalized-data validation failure are never conflated.
+STAGE_ACQUISITION = "acquisition"
+STAGE_SOURCE_SCHEMA = "source_schema"
+STAGE_NORMALIZED_VALIDATION = "normalized_validation"
+
+VALIDATION_NOT_EVALUATED = "not_evaluated"
+
 
 @dataclass(frozen=True)
 class Snapshot:
-    """An immutable local snapshot reopened from disk with verified hashes."""
+    """An immutable local snapshot or rejected attempt, reopened with verified hashes."""
 
     path: Path
     manifest: Mapping[str, object]
-    prices: pd.DataFrame
-    risk_free: pd.DataFrame
-    calendar: pd.DataFrame
+    prices: pd.DataFrame | None
+    risk_free: pd.DataFrame | None
+    calendar: pd.DataFrame | None
 
     @property
     def snapshot_id(self) -> str:
@@ -1671,28 +1701,119 @@ class Snapshot:
 
     @property
     def status(self) -> str:
-        summary = self.manifest["validation"]
+        """``accepted`` or ``rejected`` for this attempt."""
+        outcome = self.manifest.get("outcome")
+        if outcome is not None:
+            return str(outcome)
+        summary = self.manifest["validation"]  # legacy format 1 manifests
         assert isinstance(summary, Mapping)
         return str(summary["status"])
 
+    @property
+    def failure(self) -> Mapping[str, object] | None:
+        """Structured failure record when this attempt was rejected."""
+        record = self.manifest.get("failure")
+        return record if isinstance(record, Mapping) else None
 
-def _canonical_json(payload: Mapping[str, object]) -> bytes:
+
+def _canonical_json(payload: object) -> bytes:
     return json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
-def _manifest_digest(body: Mapping[str, object]) -> str:
-    return sha256_bytes(_canonical_json(body))
+def _canonical_digest(payload: object) -> str:
+    return sha256_bytes(_canonical_json(payload))
 
 
-def build_snapshot_id(retrieved_at: pd.Timestamp, body: Mapping[str, object]) -> str:
-    """Build a snapshot ID binding the retrieval instant to the manifest contents.
+def frame_digest(frame: pd.DataFrame, *, exclude: Sequence[str] = ()) -> str:
+    """Digest a table's data deterministically, ignoring ``exclude``d columns.
 
-    Because the digest of the manifest body is embedded in the ID, and the ID names
-    the snapshot directory, editing a manifest invalidates the identifier that
-    downstream experiment records refer to.
+    Hashes a canonical CSV rendering rather than the Parquet bytes, so the digest
+    depends on the data rather than on writer internals. It is reproducible for a
+    fixed environment, which is the reproducibility standard ``docs/architecture.md``
+    declares; it is not a claim of stability across arbitrary pandas versions.
     """
+    kept = [column for column in frame.columns if column not in set(exclude)]
+    ordered = frame[kept]
+    return sha256_bytes(ordered.to_csv(index=False, lineterminator="\n").encode("utf-8"))
+
+
+def _content_digests(
+    *,
+    provider_frame: pd.DataFrame | None,
+    risk_free_bytes: bytes | None,
+    normalized_prices: pd.DataFrame | None,
+    normalized_risk_free: pd.DataFrame | None,
+    calendar: pd.DataFrame | None,
+) -> dict[str, str | None]:
+    """Digest each stored payload.
+
+    The normalized digests exclude ``snapshot_id``, which is the only column whose
+    value derives from these digests. Excluding it is what keeps identity derivation
+    strictly linear instead of circular; every other column, and therefore every
+    observation, is bound.
+    """
+    return {
+        "raw_prices": (
+            None
+            if provider_frame is None
+            else frame_digest(_flatten_provider_frame(provider_frame))
+        ),
+        "raw_risk_free": None if risk_free_bytes is None else sha256_bytes(risk_free_bytes),
+        "normalized_prices": (
+            None
+            if normalized_prices is None
+            else frame_digest(normalized_prices, exclude=["snapshot_id"])
+        ),
+        "normalized_risk_free": (
+            None
+            if normalized_risk_free is None
+            else frame_digest(normalized_risk_free, exclude=["snapshot_id"])
+        ),
+        "calendar": None if calendar is None else frame_digest(calendar),
+    }
+
+
+def build_snapshot_identity(
+    *,
+    retrieved_at: pd.Timestamp,
+    provenance: Mapping[str, object],
+    content_digests: Mapping[str, str | None],
+) -> tuple[str, str, str]:
+    """Derive ``(snapshot_id, identity_digest, content_digest)``.
+
+    Identity binds the retrieval instant, the source provenance, and a digest of the
+    actual stored payloads, so two acquisitions whose retrieval metadata matches but
+    whose contents differ can never share an identity.
+    """
+    content_digest = _canonical_digest(dict(content_digests))
+    identity_digest = _canonical_digest(
+        {
+            "format": SNAPSHOT_FORMAT_VERSION,
+            "retrieved_at": pd.Timestamp(retrieved_at).tz_convert("UTC").isoformat(),
+            "provenance": provenance,
+            "content_digest": content_digest,
+        }
+    )
     stamp = pd.Timestamp(retrieved_at).tz_convert("UTC").strftime("%Y%m%dT%H%M%SZ")
-    return f"{stamp}-{_manifest_digest(body)[:_SNAPSHOT_ID_DIGEST_CHARS]}"
+    snapshot_id = f"{stamp}-v{SNAPSHOT_FORMAT_VERSION}-{identity_digest[:SNAPSHOT_ID_DIGEST_CHARS]}"
+    return snapshot_id, identity_digest, content_digest
+
+
+def manifest_digest(manifest: Mapping[str, object]) -> str:
+    """Digest a manifest, covering every field except the digest itself.
+
+    Because ``files`` is inside the digested payload, the recorded SHA-256 and byte
+    size of every stored file is protected: editing a payload and updating its
+    checksum record invalidates this digest.
+    """
+    body = {key: value for key, value in manifest.items() if key != "manifest_digest"}
+    return _canonical_digest(body)
+
+
+def snapshot_format(manifest: Mapping[str, object]) -> int:
+    """Return the snapshot identity format a manifest was written in."""
+    value = manifest.get("snapshot_format")
+    return int(value) if isinstance(value, int) else 1
 
 
 def _write_parquet(frame: pd.DataFrame, path: Path) -> None:
@@ -1700,20 +1821,83 @@ def _write_parquet(frame: pd.DataFrame, path: Path) -> None:
     frame.to_parquet(path, engine="pyarrow", index=False, compression="snappy")
 
 
+def _file_records(root: Path, names: Sequence[str]) -> dict[str, dict[str, object]]:
+    return {
+        name: {
+            "sha256": sha256_file(root / name),
+            "bytes": (root / name).stat().st_size,
+        }
+        for name in names
+    }
+
+
+def _provenance(
+    prices_download: RawPriceDownload | None,
+    rf_download: RawRiskFreeDownload | None,
+    request: AcquisitionRequest,
+    contract: CalendarContract,
+) -> dict[str, object]:
+    prices: dict[str, object] | None = None
+    if prices_download is not None:
+        prices = {
+            "library": prices_download.library,
+            "library_version": prices_download.library_version,
+            "options": {key: str(value) for key, value in prices_download.options.items()},
+            "retrieved_at": prices_download.retrieved_at.isoformat(),
+            "tickers": list(prices_download.request.tickers),
+        }
+    risk_free: dict[str, object] | None = None
+    if rf_download is not None:
+        risk_free = {
+            "url": rf_download.url,
+            "archive_member": rf_download.member_name,
+            "column": RF_SOURCE_COLUMN,
+            "percent_to_decimal": RF_PERCENT_TO_DECIMAL,
+            "source_sentinels": list(RF_SOURCE_SENTINELS),
+            "retrieved_at": rf_download.retrieved_at.isoformat(),
+        }
+    return {
+        "prices": prices,
+        "risk_free": risk_free,
+        "request": {
+            "tickers": list(request.tickers),
+            "start": _format_date(request.start),
+            "end": _format_date(request.end),
+            "warmup_end": (
+                _format_date(request.warmup_end) if request.warmup_end is not None else None
+            ),
+        },
+        "calendar": {
+            "name": contract.name,
+            "library_version": contract.library_version,
+            "timezone": contract.timezone,
+        },
+    }
+
+
 def _coverage_report(
-    prices: pd.DataFrame,
-    risk_free: pd.DataFrame,
+    prices: pd.DataFrame | None,
+    risk_free: pd.DataFrame | None,
     request: AcquisitionRequest,
 ) -> dict[str, object]:
-    observed: dict[str, object] = {}
-    for ticker in request.tickers:
-        block = prices.loc[prices["ticker"] == ticker, "session_date"]
-        observed[ticker] = {
-            "sessions": int(block.shape[0]),
-            "first_session": _format_date(block.min()) if not block.empty else None,
-            "last_session": _format_date(block.max()) if not block.empty else None,
+    observed: dict[str, object] | None = None
+    if prices is not None:
+        observed = {}
+        for ticker in request.tickers:
+            block = prices.loc[prices["ticker"] == ticker, "session_date"]
+            observed[ticker] = {
+                "sessions": int(block.shape[0]),
+                "first_session": _format_date(block.min()) if not block.empty else None,
+                "last_session": _format_date(block.max()) if not block.empty else None,
+            }
+    rates: dict[str, object] | None = None
+    if risk_free is not None:
+        sessions = risk_free["session_date"]
+        rates = {
+            "sessions": int(sessions.shape[0]),
+            "first_session": _format_date(sessions.min()) if not sessions.empty else None,
+            "last_session": _format_date(sessions.max()) if not sessions.empty else None,
         }
-    rf_sessions = risk_free["session_date"]
     return {
         "requested": {
             "tickers": list(request.tickers),
@@ -1724,11 +1908,7 @@ def _coverage_report(
             ),
         },
         "prices": observed,
-        "risk_free": {
-            "sessions": int(rf_sessions.shape[0]),
-            "first_session": _format_date(rf_sessions.min()) if not rf_sessions.empty else None,
-            "last_session": _format_date(rf_sessions.max()) if not rf_sessions.empty else None,
-        },
+        "risk_free": rates,
     }
 
 
@@ -1737,12 +1917,11 @@ def _validation_summary(
     risk_free: pd.DataFrame,
     calendar: pd.DataFrame,
     request: AcquisitionRequest,
-) -> tuple[dict[str, object], PriceValidation | None, RiskFreeValidation | None]:
+) -> dict[str, object]:
     window = request.coverage
     violations: list[str] = []
     warmup: dict[str, object] = {}
 
-    price_result: PriceValidation | None = None
     try:
         price_result = validate_daily_prices(
             prices, calendar=calendar, window=window, expected_tickers=request.tickers
@@ -1755,7 +1934,6 @@ def _validation_summary(
             for ticker, session in price_result.warmup_gaps.itertuples(index=False, name=None)
         ]
 
-    rf_result: RiskFreeValidation | None = None
     try:
         rf_result = validate_daily_rf(risk_free, calendar=calendar, window=window)
     except DataContractError as error:
@@ -1765,135 +1943,205 @@ def _validation_summary(
             _format_date(session) for session in rf_result.warmup_gaps["session_date"]
         ]
 
-    summary: dict[str, object] = {
-        "status": "accepted" if not violations else "rejected",
+    return {
+        "status": OUTCOME_ACCEPTED if not violations else OUTCOME_REJECTED,
         "violations": violations,
         "declared_warmup_gaps": warmup,
     }
-    return summary, price_result, rf_result
 
 
-def write_snapshot(
-    root: Path,
+def failure_record(
+    stage: str,
+    error: BaseException,
     *,
-    prices_download: RawPriceDownload,
-    rf_download: RawRiskFreeDownload,
-    calendar: pd.DataFrame,
-    rf_parse: RiskFreeParse | None = None,
-    normalized_prices: pd.DataFrame | None = None,
-) -> Snapshot:
-    """Write an immutable snapshot and its manifest, never overwriting an existing one.
-
-    The snapshot records the exact provider table, the original risk-free payload
-    bytes, the normalized contract tables, the pinned calendar, SHA-256 hashes of
-    every file, the full provider option mapping, source identifiers, library and
-    calendar versions, retrieval instants, a coverage report, and the validation
-    outcome. A snapshot whose inputs fail validation is still written, recorded as
-    ``rejected``, so failures are preserved rather than discarded.
-    """
-    request = prices_download.request
-    contract = calendar_contract()
-    placeholder = "pending"
-
-    prices = (
-        normalize_prices(prices_download, snapshot_id=placeholder)
-        if normalized_prices is None
-        else normalized_prices.copy()
-    )
-    parse = (
-        normalize_risk_free(rf_download, snapshot_id=placeholder) if rf_parse is None else rf_parse
-    )
-    rates = restrict_sessions(parse.table, request.coverage)
-
-    summary, _, _ = _validation_summary(prices, rates, calendar, request)
-    coverage = _coverage_report(prices, rates, request)
-
-    body: dict[str, object] = {
-        "schema_version": SNAPSHOT_SCHEMA_VERSION,
-        "data_contract_version": SCHEMA_VERSION,
-        "sources": {
-            "prices": {
-                "library": prices_download.library,
-                "library_version": prices_download.library_version,
-                "options": {key: str(value) for key, value in prices_download.options.items()},
-                "retrieved_at": prices_download.retrieved_at.isoformat(),
-                "tickers": list(request.tickers),
-            },
-            "risk_free": {
-                "url": rf_download.url,
-                "archive_member": rf_download.member_name,
-                "column": RF_SOURCE_COLUMN,
-                "percent_to_decimal": RF_PERCENT_TO_DECIMAL,
-                "source_sentinels": list(RF_SOURCE_SENTINELS),
-                "source_sentinel_sessions": list(parse.source_sentinels),
-                "source_rows": parse.source_rows,
-                "retrieved_at": rf_download.retrieved_at.isoformat(),
-            },
-        },
-        "calendar": {
-            "name": contract.name,
-            "library_version": contract.library_version,
-            "timezone": contract.timezone,
-            "first_session": _format_date(calendar["session_date"].min()),
-            "last_session": _format_date(calendar["session_date"].max()),
-        },
-        "environment": {
-            "python": platform.python_version(),
-            "platform": platform.platform(),
-            "pandas": pd.__version__,
-            "numpy": np.__version__,
-        },
-        "coverage": coverage,
-        "validation": summary,
+    detail: str | None = None,
+) -> dict[str, object]:
+    """Build a structured failure record for a rejected acquisition attempt."""
+    record: dict[str, object] = {
+        "stage": stage,
+        "category": type(error).__name__,
+        "message": str(error),
+        "rules": [],
+        "keys": [],
     }
+    if isinstance(error, DataContractError):
+        record["rules"] = sorted(error.rules)
+        record["keys"] = sorted({key for v in error.violations for key in v.keys})
+        record["violations"] = [str(violation) for violation in error.violations]
+    if detail is not None:
+        record["detail"] = detail
+    return record
 
-    snapshot_id = build_snapshot_id(prices_download.retrieved_at, body)
-    path = Path(root) / snapshot_id
-    if path.exists():
+
+def _publish(staging: Path, target: Path) -> None:
+    """Atomically move a staged attempt into place, never overwriting an existing one."""
+    if target.exists():
+        shutil.rmtree(staging, ignore_errors=True)
         _raise_if(
             [
                 Violation(
                     rule="never_overwrite",
                     table="snapshot",
                     detail=(
-                        f"snapshot directory '{path}' already exists; a repeat "
-                        "acquisition is recorded as a new vintage and a snapshot is "
-                        "never overwritten in place"
+                        f"snapshot directory '{target}' already exists; a repeat "
+                        "acquisition is recorded as a new vintage and an existing "
+                        "snapshot is never overwritten or rewritten in place"
                     ),
                 )
             ]
         )
+    target.parent.mkdir(parents=True, exist_ok=True)
+    staging.rename(target)
 
-    prices["snapshot_id"] = snapshot_id
-    prices["snapshot_id"] = prices["snapshot_id"].astype(object)
-    rates = rates.copy()
-    rates["snapshot_id"] = snapshot_id
-    rates["snapshot_id"] = rates["snapshot_id"].astype(object)
 
-    path.mkdir(parents=True)
-    (path / "raw").mkdir()
-    (path / "normalized").mkdir()
-    _write_parquet(_flatten_provider_frame(prices_download.frame), path / RAW_PRICES_PATH)
-    (path / RAW_RISK_FREE_PATH).write_bytes(rf_download.content)
-    _write_parquet(prices, path / NORMALIZED_PRICES_PATH)
-    _write_parquet(rates, path / NORMALIZED_RISK_FREE_PATH)
-    _write_parquet(calendar, path / NORMALIZED_CALENDAR_PATH)
+def write_snapshot(
+    root: Path,
+    *,
+    request: AcquisitionRequest,
+    prices_download: RawPriceDownload | None = None,
+    rf_download: RawRiskFreeDownload | None = None,
+    calendar: pd.DataFrame | None = None,
+    normalized_prices: pd.DataFrame | None = None,
+    normalized_risk_free: pd.DataFrame | None = None,
+    failure: Mapping[str, object] | None = None,
+) -> Snapshot:
+    """Freeze one acquisition attempt as an immutable, content-bound snapshot.
 
-    manifest = dict(body)
-    manifest["snapshot_id"] = snapshot_id
-    manifest["manifest_digest"] = _manifest_digest(body)
-    manifest["files"] = {
-        name: {
-            "sha256": sha256_file(path / name),
-            "bytes": (path / name).stat().st_size,
+    Payloads are staged, hashed, bound into the identity, and only then published
+    atomically under the derived ``snapshot_id``. An attempt whose normalization or
+    parsing failed stores the raw evidence it did preserve together with a structured
+    failure record, and no normalized table is fabricated for it.
+    """
+    root = Path(root)
+    contract = calendar_contract()
+    provenance = _provenance(prices_download, rf_download, request, contract)
+
+    prices = None if normalized_prices is None else normalized_prices.copy()
+    rates = None if normalized_risk_free is None else normalized_risk_free.copy()
+
+    validation: dict[str, object]
+    if prices is not None and rates is not None and calendar is not None:
+        validation = _validation_summary(prices, rates, calendar, request)
+    else:
+        validation = {
+            "status": VALIDATION_NOT_EVALUATED,
+            "violations": [],
+            "declared_warmup_gaps": {},
         }
-        for name in _SNAPSHOT_FILES
-    }
-    (path / MANIFEST_PATH).write_text(
-        json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+
+    failure_entry = dict(failure) if failure is not None else None
+    if failure_entry is None and validation["status"] == OUTCOME_REJECTED:
+        failure_entry = {
+            "stage": STAGE_NORMALIZED_VALIDATION,
+            "category": "DataContractError",
+            "message": "normalized tables violate their data contracts",
+            "rules": [],
+            "keys": [],
+            "violations": list(validation["violations"]),
+        }
+    outcome = OUTCOME_REJECTED if failure_entry is not None else OUTCOME_ACCEPTED
+
+    digests = _content_digests(
+        provider_frame=None if prices_download is None else prices_download.frame,
+        risk_free_bytes=None if rf_download is None else rf_download.content,
+        normalized_prices=prices,
+        normalized_risk_free=rates,
+        calendar=calendar,
     )
+    retrieved_at = (
+        prices_download.retrieved_at
+        if prices_download is not None
+        else (rf_download.retrieved_at if rf_download is not None else _utc_now())
+    )
+    snapshot_id, identity_digest, content_digest = build_snapshot_identity(
+        retrieved_at=retrieved_at,
+        provenance=provenance,
+        content_digests=digests,
+    )
+
+    if prices is not None:
+        prices["snapshot_id"] = pd.Series([snapshot_id] * len(prices), dtype=object)
+    if rates is not None:
+        rates["snapshot_id"] = pd.Series([snapshot_id] * len(rates), dtype=object)
+
+    staging = root / f"{_STAGING_PREFIX}{uuid.uuid4().hex}"
+    try:
+        staging.mkdir(parents=True)
+        written: list[str] = []
+        if prices_download is not None:
+            _write_parquet(
+                _flatten_provider_frame(prices_download.frame), staging / RAW_PRICES_PATH
+            )
+            written.append(RAW_PRICES_PATH)
+        if rf_download is not None:
+            target = staging / RAW_RISK_FREE_PATH
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(rf_download.content)
+            written.append(RAW_RISK_FREE_PATH)
+        if prices is not None:
+            _write_parquet(prices, staging / NORMALIZED_PRICES_PATH)
+            written.append(NORMALIZED_PRICES_PATH)
+        if rates is not None:
+            _write_parquet(rates, staging / NORMALIZED_RISK_FREE_PATH)
+            written.append(NORMALIZED_RISK_FREE_PATH)
+        if calendar is not None:
+            _write_parquet(calendar, staging / NORMALIZED_CALENDAR_PATH)
+            written.append(NORMALIZED_CALENDAR_PATH)
+
+        manifest: dict[str, object] = {
+            "snapshot_format": SNAPSHOT_FORMAT_VERSION,
+            "snapshot_id": snapshot_id,
+            "schema_version": SNAPSHOT_SCHEMA_VERSION,
+            "data_contract_version": SCHEMA_VERSION,
+            "outcome": outcome,
+            "failure": failure_entry,
+            "identity": {
+                "identity_digest": identity_digest,
+                "content_digest": content_digest,
+                "content_digests": dict(digests),
+                "retrieved_at": pd.Timestamp(retrieved_at).tz_convert("UTC").isoformat(),
+            },
+            "sources": {
+                "prices": provenance["prices"],
+                "risk_free": (
+                    None
+                    if provenance["risk_free"] is None
+                    else {
+                        **provenance["risk_free"],
+                        "source_rows": (None if rates is None else int(len(rates))),
+                    }
+                ),
+            },
+            "calendar": {
+                **provenance["calendar"],
+                "first_session": (
+                    None if calendar is None else _format_date(calendar["session_date"].min())
+                ),
+                "last_session": (
+                    None if calendar is None else _format_date(calendar["session_date"].max())
+                ),
+            },
+            "environment": {
+                "python": platform.python_version(),
+                "platform": platform.platform(),
+                "pandas": pd.__version__,
+                "numpy": np.__version__,
+            },
+            "coverage": _coverage_report(prices, rates, request),
+            "validation": validation,
+            "files": _file_records(staging, written),
+        }
+        manifest["manifest_digest"] = manifest_digest(manifest)
+        (staging / MANIFEST_PATH).write_text(
+            json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
+        _publish(staging, root / snapshot_id)
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+
     return Snapshot(
-        path=path,
+        path=root / snapshot_id,
         manifest=manifest,
         prices=prices,
         risk_free=rates,
@@ -1912,12 +2160,25 @@ def _flatten_provider_frame(frame: pd.DataFrame) -> pd.DataFrame:
     return flat.reset_index(drop=True)
 
 
-def verify_snapshot(path: Path) -> Mapping[str, object]:
-    """Verify a snapshot's manifest digest and every recorded file hash.
+def verify_snapshot(path: Path, *, require_content_binding: bool = False) -> Mapping[str, object]:
+    """Verify a stored attempt's manifest integrity, file hashes, and identity.
 
-    Raises :class:`DataContractError` naming each tampered or missing file. This
-    detects corruption and edits to the stored files or manifest; it is an integrity
-    check, not protection against an attacker who can rewrite the whole directory.
+    For format 2 the checks are, in order: the manifest digest (which covers the
+    recorded checksums and sizes), every stored file's SHA-256 and byte size, the
+    content digest recomputed from those files, and the identity derived from
+    provenance plus that content digest. Editing a payload is caught by the file
+    hash; editing a payload and its checksum record is caught by the manifest
+    digest; doing both and re-digesting the manifest is caught by the identity,
+    because the content digest no longer yields the stored ``snapshot_id``.
+
+    Format 1 snapshots predate content binding. They are still verifiable against
+    their recorded file hashes and legacy body digest, and are never rewritten, but
+    their identity does not bind payload contents. Pass
+    ``require_content_binding=True`` to reject them instead.
+
+    This is reliable content binding and tamper detection, not authentication: an
+    actor able to rewrite the whole directory, manifest and name together, can still
+    produce a self-consistent snapshot.
     """
     path = Path(path)
     manifest_file = path / MANIFEST_PATH
@@ -1932,28 +2193,130 @@ def verify_snapshot(path: Path) -> Mapping[str, object]:
             ]
         )
     manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+    version = snapshot_format(manifest)
+
+    if version == 1:
+        if require_content_binding:
+            _raise_if(
+                [
+                    Violation(
+                        rule="legacy_format",
+                        table="snapshot",
+                        detail=(
+                            f"snapshot '{path.name}' uses identity format 1, whose identity "
+                            "does not bind payload contents; re-acquire it to obtain a "
+                            "format 2 snapshot"
+                        ),
+                    )
+                ]
+            )
+        return _verify_legacy_snapshot(path, manifest)
 
     violations: list[Violation] = []
-    body = {
-        key: value
-        for key, value in manifest.items()
-        if key not in {"snapshot_id", "manifest_digest", "files"}
-    }
-    digest = _manifest_digest(body)
-    if digest != manifest.get("manifest_digest"):
+    if manifest.get("manifest_digest") != manifest_digest(manifest):
         violations.append(
             Violation(
                 rule="manifest_digest_mismatch",
                 table="snapshot",
                 detail=(
-                    "the manifest body does not match its recorded digest; the manifest "
-                    "has been edited since the snapshot was written"
+                    "the manifest does not match its recorded digest; the manifest has "
+                    "been edited since the attempt was written, including any change to a "
+                    "recorded file checksum or size"
                 ),
             )
         )
-    expected_id = build_snapshot_id(
-        pd.Timestamp(manifest["sources"]["prices"]["retrieved_at"]), body
+
+    files = manifest.get("files") or {}
+    if not isinstance(files, Mapping) or not files:
+        violations.append(
+            Violation(
+                rule="missing_file_record",
+                table="snapshot",
+                detail="the manifest records no stored files",
+            )
+        )
+        _raise_if(violations)
+
+    for name, record in sorted(files.items()):
+        target = path / name
+        if not target.is_file():
+            violations.append(
+                Violation(
+                    rule="missing_file",
+                    table="snapshot",
+                    detail=f"recorded file '{name}' is absent from the snapshot",
+                )
+            )
+            continue
+        if sha256_file(target) != record.get("sha256"):
+            violations.append(
+                Violation(
+                    rule="hash_mismatch",
+                    table="snapshot",
+                    detail=f"file '{name}' does not match its recorded SHA-256 digest",
+                )
+            )
+        if target.stat().st_size != record.get("bytes"):
+            violations.append(
+                Violation(
+                    rule="size_mismatch",
+                    table="snapshot",
+                    detail=f"file '{name}' does not match its recorded byte size",
+                )
+            )
+    _raise_if(violations)
+
+    identity = manifest.get("identity") or {}
+    recorded_digests = identity.get("content_digests") or {}
+    if _canonical_digest(dict(recorded_digests)) != identity.get("content_digest"):
+        violations.append(
+            Violation(
+                rule="content_digest_mismatch",
+                table="snapshot",
+                detail=(
+                    "the recorded per-payload digests do not combine to the recorded "
+                    "content digest"
+                ),
+            )
+        )
+    observed = _observed_content_digests(path, manifest)
+    for key, expected in sorted(recorded_digests.items()):
+        if key in observed and observed[key] != expected:
+            violations.append(
+                Violation(
+                    rule="content_digest_mismatch",
+                    table="snapshot",
+                    detail=(
+                        f"stored payload '{key}' does not match its recorded content " "digest"
+                    ),
+                )
+            )
+
+    provenance = _provenance_from_manifest(manifest)
+    expected_id, expected_identity, expected_content = build_snapshot_identity(
+        retrieved_at=pd.Timestamp(identity["retrieved_at"]),
+        provenance=provenance,
+        content_digests=recorded_digests,
     )
+    if expected_content != identity.get("content_digest"):
+        violations.append(
+            Violation(
+                rule="content_digest_mismatch",
+                table="snapshot",
+                detail="the recorded content digest is not derivable from its payload digests",
+            )
+        )
+    if expected_identity != identity.get("identity_digest"):
+        violations.append(
+            Violation(
+                rule="identity_digest_mismatch",
+                table="snapshot",
+                detail=(
+                    "the recorded identity digest is not derivable from the retrieval "
+                    "instant, provenance, and content digest"
+                ),
+            )
+        )
     if expected_id != manifest.get("snapshot_id"):
         violations.append(
             Violation(
@@ -1961,7 +2324,8 @@ def verify_snapshot(path: Path) -> Mapping[str, object]:
                 table="snapshot",
                 detail=(
                     f"snapshot_id '{manifest.get('snapshot_id')}' does not match the "
-                    f"identifier '{expected_id}' derived from the manifest body"
+                    f"identifier '{expected_id}' derived from the stored contents and "
+                    "provenance"
                 ),
             )
         )
@@ -1976,20 +2340,90 @@ def verify_snapshot(path: Path) -> Mapping[str, object]:
                 ),
             )
         )
+    _raise_if(violations)
+    return manifest
 
-    files = manifest.get("files", {})
-    for name in _SNAPSHOT_FILES:
-        target = path / name
-        record = files.get(name)
-        if record is None:
-            violations.append(
-                Violation(
-                    rule="missing_file_record",
-                    table="snapshot",
-                    detail=f"the manifest records no hash for '{name}'",
-                )
+
+def _observed_content_digests(path: Path, manifest: Mapping[str, object]) -> dict[str, str]:
+    """Recompute payload digests from the stored files."""
+    files = manifest.get("files") or {}
+    observed: dict[str, str] = {}
+    if RAW_RISK_FREE_PATH in files:
+        observed["raw_risk_free"] = sha256_bytes((path / RAW_RISK_FREE_PATH).read_bytes())
+    if RAW_PRICES_PATH in files:
+        observed["raw_prices"] = frame_digest(
+            pd.read_parquet(path / RAW_PRICES_PATH, engine="pyarrow")
+        )
+    if NORMALIZED_PRICES_PATH in files:
+        observed["normalized_prices"] = frame_digest(
+            pd.read_parquet(path / NORMALIZED_PRICES_PATH, engine="pyarrow"),
+            exclude=["snapshot_id"],
+        )
+    if NORMALIZED_RISK_FREE_PATH in files:
+        observed["normalized_risk_free"] = frame_digest(
+            pd.read_parquet(path / NORMALIZED_RISK_FREE_PATH, engine="pyarrow"),
+            exclude=["snapshot_id"],
+        )
+    if NORMALIZED_CALENDAR_PATH in files:
+        observed["calendar"] = frame_digest(
+            _restore_calendar_dtypes(
+                pd.read_parquet(path / NORMALIZED_CALENDAR_PATH, engine="pyarrow")
             )
-            continue
+        )
+    return observed
+
+
+def _provenance_from_manifest(manifest: Mapping[str, object]) -> dict[str, object]:
+    """Rebuild the identity provenance payload exactly as the writer formed it."""
+    sources = manifest.get("sources") or {}
+    risk_free = sources.get("risk_free")
+    if isinstance(risk_free, Mapping):
+        risk_free = {key: value for key, value in risk_free.items() if key != "source_rows"}
+    calendar = dict(manifest.get("calendar") or {})
+    return {
+        "prices": sources.get("prices"),
+        "risk_free": risk_free,
+        "request": (manifest.get("coverage") or {}).get("requested"),
+        "calendar": {
+            "name": calendar.get("name"),
+            "library_version": calendar.get("library_version"),
+            "timezone": calendar.get("timezone"),
+        },
+    }
+
+
+def _verify_legacy_snapshot(path: Path, manifest: Mapping[str, object]) -> Mapping[str, object]:
+    """Verify a format 1 snapshot against its recorded hashes and legacy body digest."""
+    violations: list[Violation] = []
+    body = {
+        key: value
+        for key, value in manifest.items()
+        if key not in {"snapshot_id", "manifest_digest", "files"}
+    }
+    if _canonical_digest(body) != manifest.get("manifest_digest"):
+        violations.append(
+            Violation(
+                rule="manifest_digest_mismatch",
+                table="snapshot",
+                detail=(
+                    "the format 1 manifest body does not match its recorded digest; note "
+                    "that this legacy digest never covered the recorded file checksums"
+                ),
+            )
+        )
+    if path.name != manifest.get("snapshot_id"):
+        violations.append(
+            Violation(
+                rule="snapshot_id_mismatch",
+                table="snapshot",
+                detail=(
+                    f"directory name '{path.name}' does not match manifest snapshot_id "
+                    f"'{manifest.get('snapshot_id')}'"
+                ),
+            )
+        )
+    for name, record in sorted((manifest.get("files") or {}).items()):
+        target = path / name
         if not target.is_file():
             violations.append(
                 Violation(
@@ -2011,34 +2445,55 @@ def verify_snapshot(path: Path) -> Mapping[str, object]:
     return manifest
 
 
-def open_snapshot(path: Path, *, revalidate: bool = True) -> Snapshot:
-    """Reopen a snapshot offline, verifying integrity and optionally re-validating.
-
-    Reads only local files and performs no network I/O.
-    """
-    path = Path(path)
-    manifest = verify_snapshot(path)
-    prices = pd.read_parquet(path / NORMALIZED_PRICES_PATH, engine="pyarrow")
-    rates = pd.read_parquet(path / NORMALIZED_RISK_FREE_PATH, engine="pyarrow")
-    calendar = pd.read_parquet(path / NORMALIZED_CALENDAR_PATH, engine="pyarrow")
-    prices["ticker"] = prices["ticker"].astype(object)
-    prices["snapshot_id"] = prices["snapshot_id"].astype(object)
-    rates["snapshot_id"] = rates["snapshot_id"].astype(object)
+def _restore_calendar_dtypes(calendar: pd.DataFrame) -> pd.DataFrame:
+    calendar = calendar.copy()
     calendar["calendar_name"] = calendar["calendar_name"].astype(object)
     calendar["calendar_version"] = calendar["calendar_version"].astype(object)
+    return calendar
 
-    if revalidate:
-        coverage = manifest["coverage"]["requested"]
+
+def open_snapshot(
+    path: Path, *, revalidate: bool = True, require_content_binding: bool = False
+) -> Snapshot:
+    """Reopen a stored attempt offline, verifying integrity before reading its tables.
+
+    Reads only local files and performs no network I/O. A rejected attempt reopens
+    with whatever tables it preserved; its missing normalized tables are ``None``
+    rather than fabricated.
+    """
+    path = Path(path)
+    manifest = verify_snapshot(path, require_content_binding=require_content_binding)
+    files = manifest.get("files") or {}
+
+    prices = None
+    if NORMALIZED_PRICES_PATH in files:
+        prices = pd.read_parquet(path / NORMALIZED_PRICES_PATH, engine="pyarrow")
+        prices["ticker"] = prices["ticker"].astype(object)
+        prices["snapshot_id"] = prices["snapshot_id"].astype(object)
+    rates = None
+    if NORMALIZED_RISK_FREE_PATH in files:
+        rates = pd.read_parquet(path / NORMALIZED_RISK_FREE_PATH, engine="pyarrow")
+        rates["snapshot_id"] = rates["snapshot_id"].astype(object)
+    calendar = None
+    if NORMALIZED_CALENDAR_PATH in files:
+        calendar = _restore_calendar_dtypes(
+            pd.read_parquet(path / NORMALIZED_CALENDAR_PATH, engine="pyarrow")
+        )
+
+    if revalidate and prices is not None and rates is not None and calendar is not None:
+        requested = (manifest.get("coverage") or {}).get("requested") or {}
         request = AcquisitionRequest(
-            tickers=tuple(coverage["tickers"]),
-            start=pd.Timestamp(coverage["start"]),
-            end=pd.Timestamp(coverage["end"]),
+            tickers=tuple(requested["tickers"]),
+            start=pd.Timestamp(requested["start"]),
+            end=pd.Timestamp(requested["end"]),
             warmup_end=(
-                pd.Timestamp(coverage["warmup_end"]) if coverage["warmup_end"] is not None else None
+                pd.Timestamp(requested["warmup_end"])
+                if requested.get("warmup_end") is not None
+                else None
             ),
         )
-        summary, _, _ = _validation_summary(prices, rates, calendar, request)
-        recorded = manifest["validation"]["status"]
+        summary = _validation_summary(prices, rates, calendar, request)
+        recorded = (manifest.get("validation") or {}).get("status")
         if summary["status"] != recorded:
             _raise_if(
                 [
@@ -2069,24 +2524,65 @@ def acquire_snapshot(
     opener: Callable[[str], bytes] | None = None,
     calendar_padding_days: int = 10,
 ) -> Snapshot:
-    """Download, normalize, validate, and freeze one acquisition vintage.
+    """Download, preserve, normalize, validate, and freeze one acquisition vintage.
 
-    This is the explicit network operation. Computation never calls it, and a repeat
-    acquisition produces a distinct recorded vintage rather than replacing one.
+    This is the explicit network operation; computation never calls it. Evidence is
+    preserved before anything can discard it: the provider table and the original
+    source bytes are captured first, and if parsing, normalization, or validation
+    then fails, the attempt is still frozen with that raw evidence and a structured
+    failure record. A rejected attempt never fabricates a normalized table, and a
+    repeat acquisition records a new vintage rather than replacing one.
     """
-    prices_download = download_prices(request, downloader=downloader)
-    rf_download = download_risk_free(opener=opener)
+    root = Path(root)
+    prices_download: RawPriceDownload | None = None
+    rf_download: RawRiskFreeDownload | None = None
+
+    # Stage 1: acquisition. Nothing is parsed, so a transport or empty-response
+    # failure is recorded with whatever provenance exists.
+    try:
+        prices_download = download_prices(request, downloader=downloader)
+        rf_download = download_risk_free(opener=opener)
+    except BaseException as error:
+        if isinstance(error, KeyboardInterrupt | SystemExit):
+            raise
+        return write_snapshot(
+            root,
+            request=request,
+            prices_download=prices_download,
+            rf_download=rf_download,
+            failure=failure_record(STAGE_ACQUISITION, error),
+        )
+
     calendar = build_session_calendar(
         request.start - pd.Timedelta(f"{calendar_padding_days}D"),
         request.end + pd.Timedelta(f"{calendar_padding_days}D"),
     )
-    normalized = drop_provider_absent_sessions(
-        normalize_prices(prices_download, snapshot_id="pending")
-    )
+
+    # Stage 2: parsing and normalization. The raw payloads are already in hand, so a
+    # schema failure is frozen together with the evidence that produced it.
+    try:
+        normalized_prices = drop_provider_absent_sessions(
+            normalize_prices(prices_download, snapshot_id="pending")
+        )
+        parse = normalize_risk_free(rf_download, snapshot_id="pending")
+        normalized_rf = restrict_sessions(parse.table, request.coverage)
+    except DataContractError as error:
+        return write_snapshot(
+            root,
+            request=request,
+            prices_download=prices_download,
+            rf_download=rf_download,
+            calendar=calendar,
+            failure=failure_record(STAGE_SOURCE_SCHEMA, error),
+        )
+
+    # Stage 3: contract validation of the normalized tables, recorded by write_snapshot.
     return write_snapshot(
         root,
+        request=request,
         prices_download=prices_download,
         rf_download=rf_download,
         calendar=calendar,
-        normalized_prices=normalized,
+        normalized_prices=normalized_prices,
+        normalized_risk_free=normalized_rf,
     )

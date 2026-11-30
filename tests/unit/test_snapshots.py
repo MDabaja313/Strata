@@ -18,6 +18,9 @@ from strata import data
 REQUIRED_MANIFEST_KEYS = (
     "schema_version",
     "snapshot_id",
+    "snapshot_format",
+    "outcome",
+    "identity",
     "sources",
     "calendar",
     "coverage",
@@ -31,12 +34,16 @@ def _write(tmp_path, price_download, rf_download, calendar, **kwargs):
     normalized = data.drop_provider_absent_sessions(
         data.normalize_prices(price_download, snapshot_id="pending")
     )
+    parse = data.normalize_risk_free(rf_download, snapshot_id="pending")
+    rates = data.restrict_sessions(parse.table, price_download.request.coverage)
     return data.write_snapshot(
         tmp_path,
+        request=price_download.request,
         prices_download=price_download,
         rf_download=rf_download,
         calendar=calendar,
         normalized_prices=normalized,
+        normalized_risk_free=rates,
         **kwargs,
     )
 
@@ -164,14 +171,18 @@ def test_a_repeat_acquisition_records_a_distinct_vintage(
     assert data.open_snapshot(second.path).status == "accepted"
 
 
-def test_snapshot_id_binds_the_retrieval_instant_to_the_manifest(
+def test_snapshot_id_states_its_format_instant_and_content_digest(
     tmp_path, price_download, rf_download, calendar
 ):
     snapshot = _write(tmp_path, price_download, rf_download, calendar)
-    stamp, digest = snapshot.snapshot_id.split("-")
+    stamp, marker, digest = snapshot.snapshot_id.split("-")
     assert stamp == "20261130T120000Z"
-    assert len(digest) == 12
-    assert snapshot.manifest["manifest_digest"].startswith(digest)
+    assert marker == "v2"
+    assert len(digest) == data.SNAPSHOT_ID_DIGEST_CHARS
+    assert snapshot.manifest["snapshot_format"] == data.SNAPSHOT_FORMAT_VERSION
+    # The identity suffix is a prefix of the recorded identity digest, which in turn
+    # is derived from the content digest.
+    assert snapshot.manifest["identity"]["identity_digest"].startswith(digest)
 
 
 # --- reopening offline ---------------------------------------------------
@@ -233,7 +244,7 @@ def test_tampering_with_a_normalized_table_is_detected(
 
     with pytest.raises(data.DataContractError) as excinfo:
         data.verify_snapshot(snapshot.path)
-    assert excinfo.value.rules == {"snapshot.hash_mismatch"}
+    assert "snapshot.hash_mismatch" in excinfo.value.rules
     assert "normalized/daily_prices.parquet" in str(excinfo.value)
 
 
@@ -245,7 +256,7 @@ def test_tampering_with_the_raw_payload_is_detected(
 
     with pytest.raises(data.DataContractError) as excinfo:
         data.verify_snapshot(snapshot.path)
-    assert excinfo.value.rules == {"snapshot.hash_mismatch"}
+    assert "snapshot.hash_mismatch" in excinfo.value.rules
 
 
 def test_editing_the_manifest_body_is_detected(tmp_path, price_download, rf_download, calendar):

@@ -222,6 +222,5 @@ def rf_download(french_archive) -> data.RawRiskFreeDownload:
     return data.RawRiskFreeDownload(
         content=french_archive(),
         url=data.RF_SOURCE_URL,
-        member_name="F-F_Research_Data_Factors_daily.CSV",
         retrieved_at=pd.Timestamp("2026-11-30 12:00:05", tz="UTC"),
     )

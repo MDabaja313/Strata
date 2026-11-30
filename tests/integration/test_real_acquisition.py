@@ -97,9 +97,12 @@ def test_live_risk_free_satisfies_the_contract(live_risk_free, live_request):
 def test_real_acquisition_freezes_verifies_and_reopens(tmp_path, live_request):
     snapshot = data.acquire_snapshot(tmp_path, live_request)
 
-    assert snapshot.status == "accepted", snapshot.manifest["validation"]["violations"]
-    data.verify_snapshot(snapshot.path)
-    reopened = data.open_snapshot(snapshot.path)
+    assert snapshot.status == data.OUTCOME_ACCEPTED, snapshot.manifest["validation"]
+    assert snapshot.failure is None
+    # A real acquisition must produce a content-bound (format 2) identity.
+    data.verify_snapshot(snapshot.path, require_content_binding=True)
+    assert data.snapshot_format(snapshot.manifest) == data.SNAPSHOT_FORMAT_VERSION
+    reopened = data.open_snapshot(snapshot.path, require_content_binding=True)
     pd.testing.assert_frame_equal(reopened.prices, snapshot.prices)
     assert reopened.manifest["sources"]["prices"]["library"] == "yfinance"
     assert reopened.manifest["sources"]["prices"]["library_version"] != "injected"
