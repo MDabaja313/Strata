@@ -1,0 +1,10 @@
+session_date,rf_return,snapshot_id
+2009-12-22,0.00001000,synthetic-str003-rf
+2009-12-23,0.00001000,synthetic-str003-rf
+2009-12-24,0.00001000,synthetic-str003-rf
+2009-12-28,0.00001000,synthetic-str003-rf
+2009-12-29,-0.99990000,synthetic-str003-rf
+2009-12-30,0.00001000,synthetic-str003-rf
+2009-12-31,0.00000000,synthetic-str003-rf
+2010-01-04,-99.99000000,synthetic-str003-rf
+2010-01-05,0.00001000,synthetic-str003-rf
