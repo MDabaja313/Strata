@@ -99,3 +99,33 @@ research protocol and `docs/validation.md` call out by name:
   2010-01-04 is the first January 2010 session (January 2010 entry),
   2010-01-29 is the last January 2010 session (February 2010 feature cutoff), and
   2010-02-01 is the first February 2010 session (February 2010 entry).
+
+## STR-004 provider mocks
+
+Acquisition fixtures keep the same nine-session window so price, risk-free, and
+calendar expectations line up with the STR-003 tables above.
+
+| File | Role |
+|---|---|
+| `ff_daily_factors_sample.csv` | Kenneth French daily-factor format: preamble lines, a `,Mkt-RF,SMB,HML,RF` header, the daily block, a blank line, and a copyright notice. Published percentages, including `0.000` on 2009-12-31 and `0.019` on 1998-12-22. |
+| `ff_daily_factors_sentinel.csv` | The same layout with the published `-99.99` missing-value sentinel on 2009-12-29. |
+
+`tests/conftest.py` zips these into archive bytes (`build_french_archive`), so the
+committed artifacts stay reviewable text rather than binary blobs. The layout
+mirrors the real file, which was verified first-hand from an acquired snapshot:
+its member is `F-F_Research_Data_Factors_daily.csv`, its header row is
+`,Mkt-RF,SMB,HML,RF`, and it ends with `Copyright 2026 Eugene F. Fama and
+Kenneth R. French`.
+
+Expected decimal returns are hand-converted in the tests (published percent ÷ 100,
+so `0.001` → `0.00001`, `0.000` → exactly `0.0`, `0.019` → `0.00019`, and the
+sentinel `-99.99` → `-0.9999`) rather than recomputed by the converter under test.
+
+`build_provider_frame` in `tests/conftest.py` builds a yfinance-shaped frame: a
+two-level `(ticker, field)` column index over a session index, carrying the eight
+fields yfinance returns with `auto_adjust=False` and `actions=True`. Prices reuse
+the STR-003 arithmetic (`adjusted_close = base + 0.25 * k`,
+`raw_close = round(adjusted_close * 1.05, 4)`), with the XLB distribution on
+2009-12-23 and the XLE split on 2010-01-04. Its `absent` argument pads chosen
+ticker/session pairs with NaN across every field, which is how the provider
+represents a ticker that had not yet listed.

@@ -6,9 +6,9 @@ The MVP is an offline Python research pipeline for nine established US sector ET
 
 ## Status
 
-STR-000 received conditional design approval. STR-001 and STR-002 passed review and are merged into `main`. STR-003 is implemented on a dedicated feature branch under explicit owner authorization and awaits Codex's independent review and owner-approved merge.
+STR-000 received conditional design approval. STR-001, STR-002, and STR-003 passed review and are merged into `main`. STR-004 is implemented on a dedicated feature branch under explicit owner authorization and awaits Codex's independent review and owner-approved merge.
 
-STR-003 adds offline input validation only: schemas, the pinned XNYS calendar contract, risk-free-rate validation, and committed synthetic fixtures. No data download, factor, model, or backtest logic is implemented, and no final holdout has been evaluated.
+STR-004 adds explicit data acquisition and immutable snapshots. No factor, model, backtest, or metric logic is implemented, and no final holdout performance has been evaluated: acquisition validates input integrity only.
 
 ## Design and workflow
 
@@ -23,6 +23,7 @@ STR-003 adds offline input validation only: schemas, the pinned XNYS calendar co
 - [Implementation backlog](docs/tickets/README.md)
 - [STR-002: Python package and offline checks ticket](docs/tickets/STR-002.md)
 - [STR-003: data contracts and synthetic fixtures ticket](docs/tickets/STR-003.md)
+- [STR-004: explicit acquisition and frozen snapshots ticket](docs/tickets/STR-004.md)
 
 [AGENTS.md](AGENTS.md) defines shared authority and engineering rules. [CLAUDE.md](CLAUDE.md) defines the application implementer's workflow. Codex owns architecture documentation and independent implementation review; Claude Code owns STR-002 onward application implementation. The owner approves scope, research decisions, and merges.
 
@@ -47,7 +48,36 @@ uv run --locked --offline ruff format --check .
 uv run --locked --offline pytest
 ```
 
-Data download, factor/label computation, model fitting, and backtesting commands are not implemented yet. Data snapshots and generated artifacts will be local and ignored by Git; committed synthetic fixtures support offline verification.
+`pytest` runs the offline suite only. Network-dependent integration tests are marked `network` and excluded by default; run them deliberately with `uv run --locked pytest -m network`.
+
+Factor/label computation, model fitting, backtesting, and reporting commands are not implemented yet. Data snapshots and generated artifacts are local and ignored by Git; committed synthetic fixtures support offline verification.
+
+## Explicit data acquisition
+
+Acquisition is a separate, explicitly invoked operation: no import or computation reaches a provider, and the offline test suite never touches the network.
+
+```
+uv run --locked python -m strata acquire                      # download and freeze a snapshot
+uv run --locked --offline python -m strata verify <snapshot>  # check hashes and contracts offline
+uv run --locked --offline python -m strata inspect-actions <snapshot> --ticker XLF
+```
+
+`acquire` downloads prices and corporate actions through the explicit yfinance adapter (`auto_adjust=False`, `actions=True`, `repair=False`, `back_adjust=False`, every option stated and recorded), downloads the Kenneth French daily factor archive with the standard library, converts published RF percentages to decimal returns, normalizes to the STR-003 contracts, validates, and writes an immutable snapshot under `data/snapshots/<snapshot_id>/`:
+
+```
+manifest.json                          schema, sources, options, versions, hashes, coverage, validation
+raw/prices_provider.parquet            the exact provider-returned table
+raw/risk_free_source.zip               the original source payload bytes
+normalized/daily_prices.parquet        the daily_prices contract table
+normalized/daily_rf.parquet            the daily_rf contract table
+normalized/calendar.parquet            the pinned XNYS calendar
+```
+
+A snapshot is never overwritten: a repeat acquisition records a new vintage, and the `snapshot_id` embeds both the retrieval instant and a digest of the manifest body, so editing a manifest or renaming a directory is detected. `verify` recomputes every recorded SHA-256 and re-runs contract validation. Inputs that fail validation are still written and recorded as `rejected`, so failures are preserved as evidence rather than discarded.
+
+### Data use
+
+Snapshots hold vendor data and are never committed: `/data/` is gitignored. Yahoo Finance data reached through `yfinance` is unofficial and intended for personal research use, not redistribution. The Kenneth French daily factor file carries the notice `Copyright 2026 Eugene F. Fama and Kenneth R. French`, and its data library page states no explicit permitted-use, redistribution, or citation terms. Treat both as local research inputs, cite the sources in any write-up, and confirm the current terms before publishing any derived dataset.
 
 ## Input data contracts
 
@@ -58,4 +88,6 @@ Data download, factor/label computation, model fitting, and backtesting commands
 - `CoverageWindow(required_start, required_end, warmup_end=None)` declares expected coverage. Absences inside the declared warm-up window are reported as warm-up gaps; absences inside the required evaluation window are errors. Warm-up incompleteness is never resolved by imputation.
 - Session dates are timezone-naive exchange-local calendar labels; event timestamps are timezone-aware UTC instants. `feature_cutoff_at(session)` returns the protocol's 18:00 America/New_York cutoff instant.
 
-Committed synthetic fixtures and their construction rules, deviations, and expected violated rules are documented in [tests/fixtures/README.md](tests/fixtures/README.md). They contain no vendor data and require no network access.
+`inspect_corporate_actions` reports unusual distributions, splits, and raw/adjusted divergences for human inspection before a snapshot is accepted for research; it never repairs, excludes, or re-dates an observation.
+
+Committed synthetic fixtures and provider mocks, with their construction rules, deviations, and expected violated rules, are documented in [tests/fixtures/README.md](tests/fixtures/README.md). They contain no vendor data and require no network access.

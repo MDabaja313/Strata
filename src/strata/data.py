@@ -1,22 +1,35 @@
-"""Input data contracts for Strata (STR-003).
+"""Input data contracts and explicit acquisition for Strata (STR-003, STR-004).
 
-This module implements the input validation responsibilities assigned to
-``data.py`` in ``docs/architecture.md``: schema validation, pinned XNYS calendar
-contracts, and risk-free-rate validation. Provider acquisition and snapshot I/O
-belong to STR-004; feature, label, model, and accounting logic belong to later
-tickets and are deliberately absent here.
+This module implements the responsibilities assigned to ``data.py`` in
+``docs/architecture.md``: explicit acquisition adapters, schema and calendar
+validation, and snapshot I/O. Feature, label, model, and accounting logic belong
+to later tickets and are deliberately absent here.
 
-Validation is deterministic and offline. It never fills, interpolates, reorders,
-deduplicates, or drops rows. A table either satisfies its contract and is
-returned unchanged, or :class:`DataContractError` is raised listing every
+Validation (STR-003) is deterministic and offline. It never fills, interpolates,
+reorders, deduplicates, or drops rows. A table either satisfies its contract and
+is returned unchanged, or :class:`DataContractError` is raised listing every
 violated rule together with the offending keys.
+
+Acquisition (STR-004) is an explicit operation, separate from computation. It
+performs network I/O only through :func:`download_prices` and
+:func:`download_risk_free`, both of which accept an injected transport so the
+offline test suite never reaches a provider. Snapshots are immutable: a repeat
+acquisition records a new vintage and an existing snapshot is never overwritten.
 """
 
 from __future__ import annotations
 
 import datetime as dt
-from collections.abc import Iterable, Mapping, Sequence
+import hashlib
+import io
+import json
+import platform
+import re
+import urllib.request
+import zipfile
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 
 import exchange_calendars as xcals
 import numpy as np
@@ -524,9 +537,26 @@ def build_session_calendar(start: object, end: object) -> pd.DataFrame:
                 )
             ]
         )
-    schedule = xcals.get_calendar(contract.name).schedule
+    # The calendar bounds must be requested explicitly: exchange_calendars defaults
+    # to roughly the last twenty years, which would silently clip early history and
+    # understate the expected sessions of a long research window.
+    calendar = xcals.get_calendar(contract.name, start=first, end=last)
+    schedule = calendar.schedule
     index = pd.DatetimeIndex(schedule.index)
     selected = schedule.loc[(index >= first) & (index <= last)]
+    if len(selected) == 0:
+        _raise_if(
+            [
+                Violation(
+                    rule="empty_calendar",
+                    table="calendar",
+                    detail=(
+                        f"the pinned calendar has no session in [{_format_date(first)}, "
+                        f"{_format_date(last)}]"
+                    ),
+                )
+            ]
+        )
     frame = pd.DataFrame(
         {
             "session_date": pd.DatetimeIndex(selected.index).tz_localize(None),
@@ -1057,3 +1087,1006 @@ def _check_rf_values(frame: pd.DataFrame, table: str) -> list[Violation]:
             )
         )
     return violations
+
+
+# ===========================================================================
+# STR-004: explicit acquisition, normalization, and immutable snapshots
+# ===========================================================================
+
+SNAPSHOT_SCHEMA_VERSION = "0.1"
+
+# Explicit yfinance options. Every option is stated rather than defaulted, and the
+# exact mapping is recorded in each snapshot manifest. Adjustment is off so raw and
+# adjusted closes are both preserved, actions are requested so distributions and
+# splits are retained for audit, and repair is disabled: the protocol forbids
+# unapproved vendor repairs.
+YFINANCE_DOWNLOAD_OPTIONS: Mapping[str, object] = {
+    "interval": "1d",
+    "auto_adjust": False,
+    "back_adjust": False,
+    "actions": True,
+    "repair": False,
+    "keepna": False,
+    "prepost": False,
+    "rounding": False,
+    "progress": False,
+    "threads": False,
+    "group_by": "ticker",
+    "multi_level_index": True,
+    "ignore_tz": True,
+    "timeout": 60,
+}
+
+# Provider column names expected under the options above.
+YFINANCE_PRICE_FIELDS: Mapping[str, str] = {
+    "Close": "raw_close",
+    "Adj Close": "adjusted_close",
+    "Dividends": "dividend",
+    "Stock Splits": "split_ratio",
+}
+
+# Kenneth French daily research factors. Only the RF column is used, and only for
+# evaluation; the protocol forbids using it as a predictor.
+RF_SOURCE_URL = (
+    "https://mba.tuck.dartmouth.edu/pages/faculty/ken.french/ftp/"
+    "F-F_Research_Data_Factors_daily_CSV.zip"
+)
+RF_SOURCE_COLUMN = "RF"
+# Published values are percentages; the protocol requires decimal returns.
+RF_PERCENT_TO_DECIMAL = 0.01
+# Sentinels as published, before the percent-to-decimal conversion.
+RF_SOURCE_SENTINELS: tuple[float, ...] = (-99.99, -999.0, -999.99)
+
+_RF_DATE_PATTERN = re.compile(r"^\s*(\d{8})\s*,")
+_SNAPSHOT_ID_DIGEST_CHARS = 12
+
+
+def sha256_bytes(payload: bytes) -> str:
+    """Return the SHA-256 hex digest of ``payload``."""
+    return hashlib.sha256(payload).hexdigest()
+
+
+def sha256_file(path: Path) -> str:
+    """Return the SHA-256 hex digest of a file's bytes."""
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _utc_now() -> pd.Timestamp:
+    return pd.Timestamp.now(tz="UTC").floor("s")
+
+
+# ---------------------------------------------------------------------------
+# Requests and raw downloads
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class AcquisitionRequest:
+    """Explicit acquisition configuration. Nothing is inferred from the provider."""
+
+    tickers: tuple[str, ...]
+    start: pd.Timestamp
+    end: pd.Timestamp
+    warmup_end: pd.Timestamp | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "tickers", tuple(dict.fromkeys(self.tickers)))
+        object.__setattr__(self, "start", _as_session_label(self.start))
+        object.__setattr__(self, "end", _as_session_label(self.end))
+        if self.warmup_end is not None:
+            object.__setattr__(self, "warmup_end", _as_session_label(self.warmup_end))
+        violations: list[Violation] = []
+        if not self.tickers:
+            violations.append(
+                Violation(
+                    rule="tickers_declared",
+                    table="acquisition_request",
+                    detail="at least one ticker must be requested",
+                )
+            )
+        if self.start > self.end:
+            violations.append(
+                Violation(
+                    rule="window_order",
+                    table="acquisition_request",
+                    detail=(
+                        f"start {_format_date(self.start)} is after end "
+                        f"{_format_date(self.end)}"
+                    ),
+                )
+            )
+        _raise_if(violations)
+
+    @property
+    def coverage(self) -> CoverageWindow:
+        """The coverage window the acquired tables are validated against."""
+        return CoverageWindow(
+            required_start=self.start,
+            required_end=self.end,
+            warmup_end=self.warmup_end,
+        )
+
+
+@dataclass(frozen=True)
+class RawPriceDownload:
+    """An exact provider-returned price table plus its provenance."""
+
+    frame: pd.DataFrame
+    request: AcquisitionRequest
+    options: Mapping[str, object]
+    library: str
+    library_version: str
+    retrieved_at: pd.Timestamp
+
+
+@dataclass(frozen=True)
+class RawRiskFreeDownload:
+    """The original risk-free source payload bytes plus their provenance."""
+
+    content: bytes
+    url: str
+    member_name: str
+    retrieved_at: pd.Timestamp
+
+
+def download_prices(
+    request: AcquisitionRequest,
+    *,
+    downloader: Callable[..., pd.DataFrame] | None = None,
+) -> RawPriceDownload:
+    """Download prices and corporate actions through the explicit yfinance adapter.
+
+    This performs network I/O and is never called from a unit test; tests inject a
+    ``downloader``. The provider table is returned exactly as received.
+    """
+    if downloader is None:
+        import yfinance  # imported lazily so importing strata.data stays offline
+
+        downloader = yfinance.download
+        library_version = str(yfinance.__version__)
+    else:
+        library_version = "injected"
+
+    # yfinance treats ``end`` as exclusive; request one day past the last session.
+    options = dict(YFINANCE_DOWNLOAD_OPTIONS)
+    retrieved_at = _utc_now()
+    frame = downloader(
+        list(request.tickers),
+        start=_format_date(request.start),
+        end=_format_date(request.end + pd.Timedelta("1D")),
+        **options,
+    )
+    if not isinstance(frame, pd.DataFrame) or frame.empty:
+        _raise_if(
+            [
+                Violation(
+                    rule="empty_response",
+                    table="provider_prices",
+                    detail=(
+                        "the provider returned no rows for the requested tickers and "
+                        f"range [{_format_date(request.start)}, "
+                        f"{_format_date(request.end)}]"
+                    ),
+                )
+            ]
+        )
+    return RawPriceDownload(
+        frame=frame,
+        request=request,
+        options=options,
+        library="yfinance",
+        library_version=library_version,
+        retrieved_at=retrieved_at,
+    )
+
+
+def download_risk_free(
+    *,
+    url: str = RF_SOURCE_URL,
+    opener: Callable[[str], bytes] | None = None,
+) -> RawRiskFreeDownload:
+    """Download the Kenneth French daily factor archive, preserving the original bytes.
+
+    Uses the standard library rather than an extra dependency. Tests inject
+    ``opener``; no unit test reaches the network.
+    """
+    if opener is None:
+
+        def opener(target: str) -> bytes:
+            request = urllib.request.Request(  # noqa: S310 - fixed https source
+                target,
+                headers={"User-Agent": "strata-research/0.1"},
+            )
+            with urllib.request.urlopen(request, timeout=60) as response:  # noqa: S310
+                return response.read()
+
+    retrieved_at = _utc_now()
+    content = opener(url)
+    member_name = _risk_free_member_name(content)
+    return RawRiskFreeDownload(
+        content=content,
+        url=url,
+        member_name=member_name,
+        retrieved_at=retrieved_at,
+    )
+
+
+def _risk_free_member_name(content: bytes) -> str:
+    try:
+        with zipfile.ZipFile(io.BytesIO(content)) as archive:
+            names = [name for name in archive.namelist() if name.lower().endswith(".csv")]
+    except zipfile.BadZipFile:
+        _raise_if(
+            [
+                Violation(
+                    rule="unreadable_archive",
+                    table="provider_rf",
+                    detail="the risk-free payload is not a readable zip archive",
+                )
+            ]
+        )
+    if len(names) != 1:
+        _raise_if(
+            [
+                Violation(
+                    rule="unexpected_archive",
+                    table="provider_rf",
+                    detail=(
+                        "expected exactly one CSV member in the risk-free archive, "
+                        f"found {len(names)}"
+                    ),
+                    keys=tuple(names),
+                )
+            ]
+        )
+    return names[0]
+
+
+# ---------------------------------------------------------------------------
+# Normalization to the STR-003 contracts
+# ---------------------------------------------------------------------------
+
+
+def normalize_prices(download: RawPriceDownload, *, snapshot_id: str) -> pd.DataFrame:
+    """Normalize a provider price table into the ``daily_prices`` contract.
+
+    Provider conventions are preserved as the data dictionary requires, so
+    ``split_ratio`` keeps the provider's ``0.0``-means-no-split encoding and no
+    value is rescaled, filled, or dropped. An unexpected provider schema fails
+    visibly rather than being coerced.
+    """
+    frame = download.frame
+    tickers = download.request.tickers
+    violations: list[Violation] = []
+
+    columns = frame.columns
+    if not isinstance(columns, pd.MultiIndex) or columns.nlevels != 2:
+        _raise_if(
+            [
+                Violation(
+                    rule="unexpected_schema",
+                    table="provider_prices",
+                    detail=(
+                        "expected a two-level (ticker, field) column index from the "
+                        f"configured provider options, found {type(columns).__name__} "
+                        f"with {getattr(columns, 'nlevels', 1)} level(s)"
+                    ),
+                )
+            ]
+        )
+
+    available = set(columns)
+    missing: list[str] = []
+    for ticker in tickers:
+        for field in YFINANCE_PRICE_FIELDS:
+            if (ticker, field) not in available:
+                missing.append(f"{ticker}|{field}")
+    if missing:
+        violations.append(
+            Violation(
+                rule="unexpected_schema",
+                table="provider_prices",
+                detail=(
+                    "the provider response is missing required (ticker, field) columns; "
+                    "the adapter does not substitute or infer provider fields"
+                ),
+                keys=tuple(missing),
+            )
+        )
+    _raise_if(violations)
+
+    index = pd.DatetimeIndex(frame.index)
+    if index.tz is not None:
+        index = index.tz_convert(EXCHANGE_TIMEZONE).tz_localize(None)
+    sessions = pd.DatetimeIndex(index).normalize()
+
+    parts: list[pd.DataFrame] = []
+    for ticker in tickers:
+        block = {
+            contract: pd.to_numeric(frame[(ticker, field)], errors="coerce").astype("float64")
+            for field, contract in YFINANCE_PRICE_FIELDS.items()
+        }
+        part = pd.DataFrame(block)
+        part.insert(0, "session_date", sessions)
+        part.insert(0, "ticker", ticker)
+        parts.append(part.reset_index(drop=True))
+
+    table = pd.concat(parts, ignore_index=True)
+    table["snapshot_id"] = snapshot_id
+    table["ticker"] = table["ticker"].astype(object)
+    table["snapshot_id"] = table["snapshot_id"].astype(object)
+    ordered = [*DAILY_PRICES_COLUMNS]
+    table = table[ordered]
+    return table.sort_values(["ticker", "session_date"]).reset_index(drop=True)
+
+
+def drop_provider_absent_sessions(table: pd.DataFrame) -> pd.DataFrame:
+    """Remove rows the provider returned with no price at all.
+
+    ``yfinance`` pads a multi-ticker frame to the union of all sessions, so a ticker
+    that had not yet listed appears with every price field NaN. Those padded rows are
+    not observations and are not vendor data: removing them is the opposite of
+    imputation, and the resulting absences are then reported by coverage validation
+    rather than hidden. Rows with a partial price record are kept so validation can
+    reject them.
+    """
+    absent = (
+        table["raw_close"].isna()
+        & table["adjusted_close"].isna()
+        & table["dividend"].isna()
+        & table["split_ratio"].isna()
+    )
+    return table.loc[~absent].reset_index(drop=True)
+
+
+@dataclass(frozen=True)
+class RiskFreeParse:
+    """A parsed risk-free table plus the sentinel evidence found in the source."""
+
+    table: pd.DataFrame
+    source_sentinels: tuple[str, ...]
+    source_rows: int
+
+
+def normalize_risk_free(download: RawRiskFreeDownload, *, snapshot_id: str) -> RiskFreeParse:
+    """Parse the daily factor archive and convert published percentages to decimals.
+
+    Every published value is divided by 100, including the source missing-value
+    sentinels, which therefore survive into the normalized table in their decimal
+    form and are rejected by :func:`validate_daily_rf`. Nothing is dropped or
+    substituted, so a missing rate can never become a zero rate.
+    """
+    with zipfile.ZipFile(io.BytesIO(download.content)) as archive:
+        raw_text = archive.read(download.member_name).decode("utf-8-sig", errors="strict")
+
+    lines = raw_text.splitlines()
+    header_index = next(
+        (
+            position
+            for position, line in enumerate(lines)
+            if RF_SOURCE_COLUMN in [cell.strip() for cell in line.split(",")]
+        ),
+        None,
+    )
+    if header_index is None:
+        _raise_if(
+            [
+                Violation(
+                    rule="unexpected_schema",
+                    table="provider_rf",
+                    detail=(
+                        f"no header row declaring a '{RF_SOURCE_COLUMN}' column was found "
+                        f"in archive member '{download.member_name}'"
+                    ),
+                )
+            ]
+        )
+
+    header = [cell.strip() for cell in lines[header_index].split(",")]
+    rf_position = header.index(RF_SOURCE_COLUMN)
+
+    dates: list[str] = []
+    values: list[float] = []
+    for line in lines[header_index + 1 :]:
+        match = _RF_DATE_PATTERN.match(line)
+        if match is None:
+            if dates:
+                break  # the daily block has ended (annual block or copyright notice)
+            continue
+        cells = [cell.strip() for cell in line.split(",")]
+        if len(cells) <= rf_position:
+            _raise_if(
+                [
+                    Violation(
+                        rule="unexpected_schema",
+                        table="provider_rf",
+                        detail=(
+                            f"row dated {match.group(1)} has {len(cells)} fields, too few "
+                            f"to hold the '{RF_SOURCE_COLUMN}' column at position "
+                            f"{rf_position}"
+                        ),
+                    )
+                ]
+            )
+        dates.append(match.group(1))
+        values.append(float(cells[rf_position]))
+
+    if not dates:
+        _raise_if(
+            [
+                Violation(
+                    rule="empty_response",
+                    table="provider_rf",
+                    detail="the risk-free archive contained no daily observations",
+                )
+            ]
+        )
+
+    published = pd.Series(values, dtype="float64")
+    sentinel_mask = pd.Series(False, index=published.index)
+    for marker in RF_SOURCE_SENTINELS:
+        sentinel_mask |= published.sub(marker).abs().le(RF_SENTINEL_TOLERANCE)
+
+    session_dates = pd.to_datetime(pd.Series(dates), format="%Y%m%d")
+    table = pd.DataFrame(
+        {
+            "session_date": session_dates,
+            "rf_return": published * RF_PERCENT_TO_DECIMAL,
+            "snapshot_id": pd.Series([snapshot_id] * len(dates), dtype=object),
+        }
+    )
+    sentinels = tuple(_format_date(value) for value in session_dates[sentinel_mask].tolist())
+    return RiskFreeParse(
+        table=table.reset_index(drop=True),
+        source_sentinels=sentinels,
+        source_rows=len(dates),
+    )
+
+
+def restrict_sessions(table: pd.DataFrame, window: CoverageWindow) -> pd.DataFrame:
+    """Return the rows of ``table`` whose session date lies inside ``window``.
+
+    Used to narrow the full published risk-free history to the requested range. This
+    is a declared selection of the requested window, not a repair: it removes no row
+    inside the window and alters no value.
+    """
+    sessions = pd.DatetimeIndex(table["session_date"])
+    mask = (sessions >= window.required_start) & (sessions <= window.required_end)
+    return table.loc[mask].reset_index(drop=True)
+
+
+# ---------------------------------------------------------------------------
+# Corporate-action inspection
+# ---------------------------------------------------------------------------
+
+# A distribution worth at least this fraction of the session close, or an adjusted
+# return diverging from the raw return by at least this much, is reported for human
+# inspection. These are reporting thresholds only: nothing is repaired or excluded.
+UNUSUAL_DISTRIBUTION_FRACTION = 0.01
+UNUSUAL_ADJUSTMENT_DIVERGENCE = 0.01
+
+
+def inspect_corporate_actions(
+    table: pd.DataFrame,
+    *,
+    distribution_fraction: float = UNUSUAL_DISTRIBUTION_FRACTION,
+    adjustment_divergence: float = UNUSUAL_ADJUSTMENT_DIVERGENCE,
+) -> pd.DataFrame:
+    """Report unusual distributions, splits, and raw/adjusted divergences.
+
+    The protocol requires a human to inspect unusual adjustments, including the 2016
+    XLF real-estate carve-out, before a snapshot is accepted for research. This
+    function only surfaces candidates: it never repairs, excludes, or re-dates an
+    observation.
+    """
+    rows: list[dict[str, object]] = []
+    for ticker, block in table.groupby("ticker", sort=True):
+        ordered = block.sort_values("session_date").reset_index(drop=True)
+        raw_return = ordered["raw_close"].pct_change()
+        adjusted_return = ordered["adjusted_close"].pct_change()
+        divergence = (adjusted_return - raw_return).abs()
+        fraction = ordered["dividend"] / ordered["raw_close"]
+        flagged = (
+            fraction.ge(distribution_fraction)
+            | ordered["split_ratio"].gt(0.0)
+            | divergence.ge(adjustment_divergence)
+        )
+        for position in ordered.index[flagged.fillna(False)]:
+            reasons = []
+            if fraction.iloc[position] >= distribution_fraction:
+                reasons.append("large_distribution")
+            if ordered.loc[position, "split_ratio"] > 0.0:
+                reasons.append("split")
+            if divergence.iloc[position] >= adjustment_divergence:
+                reasons.append("raw_adjusted_divergence")
+            rows.append(
+                {
+                    "ticker": ticker,
+                    "session_date": ordered.loc[position, "session_date"],
+                    "raw_close": ordered.loc[position, "raw_close"],
+                    "adjusted_close": ordered.loc[position, "adjusted_close"],
+                    "dividend": ordered.loc[position, "dividend"],
+                    "split_ratio": ordered.loc[position, "split_ratio"],
+                    "distribution_fraction": fraction.iloc[position],
+                    "raw_adjusted_divergence": divergence.iloc[position],
+                    "reasons": "+".join(reasons),
+                }
+            )
+    report = pd.DataFrame(
+        rows,
+        columns=[
+            "ticker",
+            "session_date",
+            "raw_close",
+            "adjusted_close",
+            "dividend",
+            "split_ratio",
+            "distribution_fraction",
+            "raw_adjusted_divergence",
+            "reasons",
+        ],
+    )
+    if report.empty:
+        report["session_date"] = report["session_date"].astype(SESSION_DATE_DTYPE)
+    return report.reset_index(drop=True)
+
+
+# ---------------------------------------------------------------------------
+# Snapshot manifests and storage
+# ---------------------------------------------------------------------------
+
+RAW_PRICES_PATH = "raw/prices_provider.parquet"
+RAW_RISK_FREE_PATH = "raw/risk_free_source.zip"
+NORMALIZED_PRICES_PATH = "normalized/daily_prices.parquet"
+NORMALIZED_RISK_FREE_PATH = "normalized/daily_rf.parquet"
+NORMALIZED_CALENDAR_PATH = "normalized/calendar.parquet"
+MANIFEST_PATH = "manifest.json"
+
+_SNAPSHOT_FILES: tuple[str, ...] = (
+    RAW_PRICES_PATH,
+    RAW_RISK_FREE_PATH,
+    NORMALIZED_PRICES_PATH,
+    NORMALIZED_RISK_FREE_PATH,
+    NORMALIZED_CALENDAR_PATH,
+)
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    """An immutable local snapshot reopened from disk with verified hashes."""
+
+    path: Path
+    manifest: Mapping[str, object]
+    prices: pd.DataFrame
+    risk_free: pd.DataFrame
+    calendar: pd.DataFrame
+
+    @property
+    def snapshot_id(self) -> str:
+        return str(self.manifest["snapshot_id"])
+
+    @property
+    def status(self) -> str:
+        summary = self.manifest["validation"]
+        assert isinstance(summary, Mapping)
+        return str(summary["status"])
+
+
+def _canonical_json(payload: Mapping[str, object]) -> bytes:
+    return json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def _manifest_digest(body: Mapping[str, object]) -> str:
+    return sha256_bytes(_canonical_json(body))
+
+
+def build_snapshot_id(retrieved_at: pd.Timestamp, body: Mapping[str, object]) -> str:
+    """Build a snapshot ID binding the retrieval instant to the manifest contents.
+
+    Because the digest of the manifest body is embedded in the ID, and the ID names
+    the snapshot directory, editing a manifest invalidates the identifier that
+    downstream experiment records refer to.
+    """
+    stamp = pd.Timestamp(retrieved_at).tz_convert("UTC").strftime("%Y%m%dT%H%M%SZ")
+    return f"{stamp}-{_manifest_digest(body)[:_SNAPSHOT_ID_DIGEST_CHARS]}"
+
+
+def _write_parquet(frame: pd.DataFrame, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    frame.to_parquet(path, engine="pyarrow", index=False, compression="snappy")
+
+
+def _coverage_report(
+    prices: pd.DataFrame,
+    risk_free: pd.DataFrame,
+    request: AcquisitionRequest,
+) -> dict[str, object]:
+    observed: dict[str, object] = {}
+    for ticker in request.tickers:
+        block = prices.loc[prices["ticker"] == ticker, "session_date"]
+        observed[ticker] = {
+            "sessions": int(block.shape[0]),
+            "first_session": _format_date(block.min()) if not block.empty else None,
+            "last_session": _format_date(block.max()) if not block.empty else None,
+        }
+    rf_sessions = risk_free["session_date"]
+    return {
+        "requested": {
+            "tickers": list(request.tickers),
+            "start": _format_date(request.start),
+            "end": _format_date(request.end),
+            "warmup_end": (
+                _format_date(request.warmup_end) if request.warmup_end is not None else None
+            ),
+        },
+        "prices": observed,
+        "risk_free": {
+            "sessions": int(rf_sessions.shape[0]),
+            "first_session": _format_date(rf_sessions.min()) if not rf_sessions.empty else None,
+            "last_session": _format_date(rf_sessions.max()) if not rf_sessions.empty else None,
+        },
+    }
+
+
+def _validation_summary(
+    prices: pd.DataFrame,
+    risk_free: pd.DataFrame,
+    calendar: pd.DataFrame,
+    request: AcquisitionRequest,
+) -> tuple[dict[str, object], PriceValidation | None, RiskFreeValidation | None]:
+    window = request.coverage
+    violations: list[str] = []
+    warmup: dict[str, object] = {}
+
+    price_result: PriceValidation | None = None
+    try:
+        price_result = validate_daily_prices(
+            prices, calendar=calendar, window=window, expected_tickers=request.tickers
+        )
+    except DataContractError as error:
+        violations.extend(str(violation) for violation in error.violations)
+    else:
+        warmup["prices"] = [
+            f"{ticker}|{_format_date(session)}"
+            for ticker, session in price_result.warmup_gaps.itertuples(index=False, name=None)
+        ]
+
+    rf_result: RiskFreeValidation | None = None
+    try:
+        rf_result = validate_daily_rf(risk_free, calendar=calendar, window=window)
+    except DataContractError as error:
+        violations.extend(str(violation) for violation in error.violations)
+    else:
+        warmup["risk_free"] = [
+            _format_date(session) for session in rf_result.warmup_gaps["session_date"]
+        ]
+
+    summary: dict[str, object] = {
+        "status": "accepted" if not violations else "rejected",
+        "violations": violations,
+        "declared_warmup_gaps": warmup,
+    }
+    return summary, price_result, rf_result
+
+
+def write_snapshot(
+    root: Path,
+    *,
+    prices_download: RawPriceDownload,
+    rf_download: RawRiskFreeDownload,
+    calendar: pd.DataFrame,
+    rf_parse: RiskFreeParse | None = None,
+    normalized_prices: pd.DataFrame | None = None,
+) -> Snapshot:
+    """Write an immutable snapshot and its manifest, never overwriting an existing one.
+
+    The snapshot records the exact provider table, the original risk-free payload
+    bytes, the normalized contract tables, the pinned calendar, SHA-256 hashes of
+    every file, the full provider option mapping, source identifiers, library and
+    calendar versions, retrieval instants, a coverage report, and the validation
+    outcome. A snapshot whose inputs fail validation is still written, recorded as
+    ``rejected``, so failures are preserved rather than discarded.
+    """
+    request = prices_download.request
+    contract = calendar_contract()
+    placeholder = "pending"
+
+    prices = (
+        normalize_prices(prices_download, snapshot_id=placeholder)
+        if normalized_prices is None
+        else normalized_prices.copy()
+    )
+    parse = (
+        normalize_risk_free(rf_download, snapshot_id=placeholder) if rf_parse is None else rf_parse
+    )
+    rates = restrict_sessions(parse.table, request.coverage)
+
+    summary, _, _ = _validation_summary(prices, rates, calendar, request)
+    coverage = _coverage_report(prices, rates, request)
+
+    body: dict[str, object] = {
+        "schema_version": SNAPSHOT_SCHEMA_VERSION,
+        "data_contract_version": SCHEMA_VERSION,
+        "sources": {
+            "prices": {
+                "library": prices_download.library,
+                "library_version": prices_download.library_version,
+                "options": {key: str(value) for key, value in prices_download.options.items()},
+                "retrieved_at": prices_download.retrieved_at.isoformat(),
+                "tickers": list(request.tickers),
+            },
+            "risk_free": {
+                "url": rf_download.url,
+                "archive_member": rf_download.member_name,
+                "column": RF_SOURCE_COLUMN,
+                "percent_to_decimal": RF_PERCENT_TO_DECIMAL,
+                "source_sentinels": list(RF_SOURCE_SENTINELS),
+                "source_sentinel_sessions": list(parse.source_sentinels),
+                "source_rows": parse.source_rows,
+                "retrieved_at": rf_download.retrieved_at.isoformat(),
+            },
+        },
+        "calendar": {
+            "name": contract.name,
+            "library_version": contract.library_version,
+            "timezone": contract.timezone,
+            "first_session": _format_date(calendar["session_date"].min()),
+            "last_session": _format_date(calendar["session_date"].max()),
+        },
+        "environment": {
+            "python": platform.python_version(),
+            "platform": platform.platform(),
+            "pandas": pd.__version__,
+            "numpy": np.__version__,
+        },
+        "coverage": coverage,
+        "validation": summary,
+    }
+
+    snapshot_id = build_snapshot_id(prices_download.retrieved_at, body)
+    path = Path(root) / snapshot_id
+    if path.exists():
+        _raise_if(
+            [
+                Violation(
+                    rule="never_overwrite",
+                    table="snapshot",
+                    detail=(
+                        f"snapshot directory '{path}' already exists; a repeat "
+                        "acquisition is recorded as a new vintage and a snapshot is "
+                        "never overwritten in place"
+                    ),
+                )
+            ]
+        )
+
+    prices["snapshot_id"] = snapshot_id
+    prices["snapshot_id"] = prices["snapshot_id"].astype(object)
+    rates = rates.copy()
+    rates["snapshot_id"] = snapshot_id
+    rates["snapshot_id"] = rates["snapshot_id"].astype(object)
+
+    path.mkdir(parents=True)
+    (path / "raw").mkdir()
+    (path / "normalized").mkdir()
+    _write_parquet(_flatten_provider_frame(prices_download.frame), path / RAW_PRICES_PATH)
+    (path / RAW_RISK_FREE_PATH).write_bytes(rf_download.content)
+    _write_parquet(prices, path / NORMALIZED_PRICES_PATH)
+    _write_parquet(rates, path / NORMALIZED_RISK_FREE_PATH)
+    _write_parquet(calendar, path / NORMALIZED_CALENDAR_PATH)
+
+    manifest = dict(body)
+    manifest["snapshot_id"] = snapshot_id
+    manifest["manifest_digest"] = _manifest_digest(body)
+    manifest["files"] = {
+        name: {
+            "sha256": sha256_file(path / name),
+            "bytes": (path / name).stat().st_size,
+        }
+        for name in _SNAPSHOT_FILES
+    }
+    (path / MANIFEST_PATH).write_text(
+        json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    return Snapshot(
+        path=path,
+        manifest=manifest,
+        prices=prices,
+        risk_free=rates,
+        calendar=calendar,
+    )
+
+
+def _flatten_provider_frame(frame: pd.DataFrame) -> pd.DataFrame:
+    """Flatten the provider's column index for Parquet without altering any value."""
+    flat = frame.copy()
+    if isinstance(flat.columns, pd.MultiIndex):
+        flat.columns = ["|".join(str(level) for level in name) for name in flat.columns]
+    else:
+        flat.columns = [str(name) for name in flat.columns]
+    flat.insert(0, "provider_index", [str(value) for value in frame.index])
+    return flat.reset_index(drop=True)
+
+
+def verify_snapshot(path: Path) -> Mapping[str, object]:
+    """Verify a snapshot's manifest digest and every recorded file hash.
+
+    Raises :class:`DataContractError` naming each tampered or missing file. This
+    detects corruption and edits to the stored files or manifest; it is an integrity
+    check, not protection against an attacker who can rewrite the whole directory.
+    """
+    path = Path(path)
+    manifest_file = path / MANIFEST_PATH
+    if not manifest_file.is_file():
+        _raise_if(
+            [
+                Violation(
+                    rule="missing_manifest",
+                    table="snapshot",
+                    detail=f"no manifest at '{manifest_file}'",
+                )
+            ]
+        )
+    manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+
+    violations: list[Violation] = []
+    body = {
+        key: value
+        for key, value in manifest.items()
+        if key not in {"snapshot_id", "manifest_digest", "files"}
+    }
+    digest = _manifest_digest(body)
+    if digest != manifest.get("manifest_digest"):
+        violations.append(
+            Violation(
+                rule="manifest_digest_mismatch",
+                table="snapshot",
+                detail=(
+                    "the manifest body does not match its recorded digest; the manifest "
+                    "has been edited since the snapshot was written"
+                ),
+            )
+        )
+    expected_id = build_snapshot_id(
+        pd.Timestamp(manifest["sources"]["prices"]["retrieved_at"]), body
+    )
+    if expected_id != manifest.get("snapshot_id"):
+        violations.append(
+            Violation(
+                rule="snapshot_id_mismatch",
+                table="snapshot",
+                detail=(
+                    f"snapshot_id '{manifest.get('snapshot_id')}' does not match the "
+                    f"identifier '{expected_id}' derived from the manifest body"
+                ),
+            )
+        )
+    if path.name != manifest.get("snapshot_id"):
+        violations.append(
+            Violation(
+                rule="snapshot_id_mismatch",
+                table="snapshot",
+                detail=(
+                    f"directory name '{path.name}' does not match manifest snapshot_id "
+                    f"'{manifest.get('snapshot_id')}'"
+                ),
+            )
+        )
+
+    files = manifest.get("files", {})
+    for name in _SNAPSHOT_FILES:
+        target = path / name
+        record = files.get(name)
+        if record is None:
+            violations.append(
+                Violation(
+                    rule="missing_file_record",
+                    table="snapshot",
+                    detail=f"the manifest records no hash for '{name}'",
+                )
+            )
+            continue
+        if not target.is_file():
+            violations.append(
+                Violation(
+                    rule="missing_file",
+                    table="snapshot",
+                    detail=f"recorded file '{name}' is absent from the snapshot",
+                )
+            )
+            continue
+        if sha256_file(target) != record.get("sha256"):
+            violations.append(
+                Violation(
+                    rule="hash_mismatch",
+                    table="snapshot",
+                    detail=f"file '{name}' does not match its recorded SHA-256 digest",
+                )
+            )
+    _raise_if(violations)
+    return manifest
+
+
+def open_snapshot(path: Path, *, revalidate: bool = True) -> Snapshot:
+    """Reopen a snapshot offline, verifying integrity and optionally re-validating.
+
+    Reads only local files and performs no network I/O.
+    """
+    path = Path(path)
+    manifest = verify_snapshot(path)
+    prices = pd.read_parquet(path / NORMALIZED_PRICES_PATH, engine="pyarrow")
+    rates = pd.read_parquet(path / NORMALIZED_RISK_FREE_PATH, engine="pyarrow")
+    calendar = pd.read_parquet(path / NORMALIZED_CALENDAR_PATH, engine="pyarrow")
+    prices["ticker"] = prices["ticker"].astype(object)
+    prices["snapshot_id"] = prices["snapshot_id"].astype(object)
+    rates["snapshot_id"] = rates["snapshot_id"].astype(object)
+    calendar["calendar_name"] = calendar["calendar_name"].astype(object)
+    calendar["calendar_version"] = calendar["calendar_version"].astype(object)
+
+    if revalidate:
+        coverage = manifest["coverage"]["requested"]
+        request = AcquisitionRequest(
+            tickers=tuple(coverage["tickers"]),
+            start=pd.Timestamp(coverage["start"]),
+            end=pd.Timestamp(coverage["end"]),
+            warmup_end=(
+                pd.Timestamp(coverage["warmup_end"]) if coverage["warmup_end"] is not None else None
+            ),
+        )
+        summary, _, _ = _validation_summary(prices, rates, calendar, request)
+        recorded = manifest["validation"]["status"]
+        if summary["status"] != recorded:
+            _raise_if(
+                [
+                    Violation(
+                        rule="validation_status_mismatch",
+                        table="snapshot",
+                        detail=(
+                            f"reopened snapshot validates as '{summary['status']}' but the "
+                            f"manifest records '{recorded}'"
+                        ),
+                    )
+                ]
+            )
+    return Snapshot(
+        path=path,
+        manifest=manifest,
+        prices=prices,
+        risk_free=rates,
+        calendar=calendar,
+    )
+
+
+def acquire_snapshot(
+    root: Path,
+    request: AcquisitionRequest,
+    *,
+    downloader: Callable[..., pd.DataFrame] | None = None,
+    opener: Callable[[str], bytes] | None = None,
+    calendar_padding_days: int = 10,
+) -> Snapshot:
+    """Download, normalize, validate, and freeze one acquisition vintage.
+
+    This is the explicit network operation. Computation never calls it, and a repeat
+    acquisition produces a distinct recorded vintage rather than replacing one.
+    """
+    prices_download = download_prices(request, downloader=downloader)
+    rf_download = download_risk_free(opener=opener)
+    calendar = build_session_calendar(
+        request.start - pd.Timedelta(f"{calendar_padding_days}D"),
+        request.end + pd.Timedelta(f"{calendar_padding_days}D"),
+    )
+    normalized = drop_provider_absent_sessions(
+        normalize_prices(prices_download, snapshot_id="pending")
+    )
+    return write_snapshot(
+        root,
+        prices_download=prices_download,
+        rf_download=rf_download,
+        calendar=calendar,
+        normalized_prices=normalized,
+    )

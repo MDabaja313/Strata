@@ -240,3 +240,32 @@ def test_warmup_end_outside_the_window_is_rejected():
             warmup_end=pd.Timestamp("2010-02-01"),
         )
     assert excinfo.value.rules == {"coverage_window.warmup_bounds"}
+
+
+def test_calendar_covers_history_older_than_the_library_default_bounds():
+    """exchange_calendars defaults to ~20 years; the bounds must be requested.
+
+    The research window starts in December 1998, so a clipped calendar would
+    understate the expected sessions and silently excuse missing vendor records.
+    """
+    early = data.build_session_calendar("1998-12-01", "1999-01-31")
+    sessions = data.session_index(early)
+
+    # Independently stated NYSE facts for December 1998.
+    assert sessions[0] == pd.Timestamp("1998-12-01")
+    assert pd.Timestamp("1998-12-25") not in set(sessions)  # Christmas, observed Friday
+    assert pd.Timestamp("1999-01-01") not in set(sessions)  # New Year's Day
+    assert pd.Timestamp("1999-01-18") not in set(sessions)  # Martin Luther King Jr. Day
+    assert data.last_session_of_month(early, 1998, 12) == pd.Timestamp("1998-12-31")
+    assert data.first_session_of_month(early, 1999, 1) == pd.Timestamp("1999-01-04")
+    # 1998-12-24 was a 13:00 early close.
+    assert pd.Timestamp("1998-12-24") in set(data.early_close_sessions(early))
+
+
+def test_long_research_window_calendar_is_contiguous_from_1998():
+    calendar = data.build_session_calendar("1998-12-01", "2026-02-10")
+    sessions = data.session_index(calendar)
+    assert sessions[0] == pd.Timestamp("1998-12-01")
+    assert sessions[-1] >= pd.Timestamp("2026-01-30")
+    assert sessions.is_monotonic_increasing
+    assert not sessions.has_duplicates

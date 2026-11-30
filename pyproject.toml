@@ -29,6 +29,12 @@ packages = ["src/strata"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# The default run is the offline suite. Network-dependent integration tests are
+# explicit activity: run them with `pytest -m network`.
+addopts = "-m 'not network'"
+markers = [
+    "network: requires live provider access; excluded from the offline suite",
+]
 
 [tool.ruff]
 line-length = 100
