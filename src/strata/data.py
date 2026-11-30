@@ -1747,13 +1747,18 @@ class Snapshot:
 
     @property
     def status(self) -> str:
-        """``accepted`` or ``rejected`` for this attempt."""
-        outcome = self.manifest.get("outcome")
-        if outcome is not None:
-            return str(outcome)
-        summary = self.manifest["validation"]  # legacy format 1 manifests
-        assert isinstance(summary, Mapping)
-        return str(summary["status"])
+        """``accepted`` or ``rejected`` for this attempt.
+
+        Format 2 manifests always declare ``outcome`` explicitly. The legacy
+        ``validation.status`` fallback applies only to format 1, which predates the
+        field; using it for format 2 would let a manifest with its outcome removed
+        present itself as accepted.
+        """
+        if snapshot_format(self.manifest) == 1:
+            summary = self.manifest["validation"]
+            assert isinstance(summary, Mapping)
+            return str(summary["status"])
+        return str(self.manifest["outcome"])
 
     @property
     def failure(self) -> Mapping[str, object] | None:
@@ -2302,7 +2307,13 @@ def verify_snapshot(path: Path, *, require_content_binding: bool = False) -> Map
             )
         )
 
-    outcome = manifest.get("outcome")
+    # The outcome declaration is settled before any file-level check, so a manifest
+    # with no declared outcome fails on the outcome contract rather than
+    # incidentally on a missing file record.
+    violations.extend(_check_outcome_declared(manifest))
+    _raise_if(violations)
+
+    outcome = manifest["outcome"]
     files = manifest.get("files")
     if not isinstance(files, Mapping):
         violations.append(
@@ -2439,26 +2450,54 @@ def verify_snapshot(path: Path, *, require_content_binding: bool = False) -> Map
     return manifest
 
 
+def _check_outcome_declared(manifest: Mapping[str, object]) -> list[Violation]:
+    """Require a format 2 manifest to declare an explicit, recognized outcome.
+
+    Every format 2 snapshot states whether the attempt was accepted or rejected.
+    Without that, an absent outcome would leave completeness unenforceable and the
+    legacy ``validation.status`` fallback could present incomplete inputs as
+    accepted.
+    """
+    if "outcome" not in manifest or manifest["outcome"] is None:
+        return [
+            Violation(
+                rule="missing_outcome",
+                table="snapshot",
+                detail=(
+                    "a format 2 manifest must declare an explicit 'outcome' of "
+                    f"'{OUTCOME_ACCEPTED}' or '{OUTCOME_REJECTED}'"
+                ),
+            )
+        ]
+    outcome = manifest["outcome"]
+    if not isinstance(outcome, str) or outcome not in (OUTCOME_ACCEPTED, OUTCOME_REJECTED):
+        return [
+            Violation(
+                rule="invalid_outcome",
+                table="snapshot",
+                detail=(
+                    f"outcome {outcome!r} is neither '{OUTCOME_ACCEPTED}' nor "
+                    f"'{OUTCOME_REJECTED}'"
+                ),
+            )
+        ]
+    return []
+
+
 def _check_outcome_completeness(
     manifest: Mapping[str, object], files: Mapping[str, object]
 ) -> list[Violation]:
     """Reject an accepted manifest that is not in fact fully validated.
 
     Enforced independently of the writer, so an edited or hand-assembled manifest
-    cannot present incomplete inputs as accepted.
+    cannot present incomplete inputs as accepted. Callers validate the outcome
+    declaration first with :func:`_check_outcome_declared`, so by here the outcome
+    is known to be exactly ``accepted`` or ``rejected``.
     """
     outcome = manifest.get("outcome")
-    if outcome is None or outcome == OUTCOME_REJECTED:
+    if outcome != OUTCOME_ACCEPTED:
         return []
     violations: list[Violation] = []
-    if outcome != OUTCOME_ACCEPTED:
-        return [
-            Violation(
-                rule="unknown_outcome",
-                table="snapshot",
-                detail=f"outcome '{outcome}' is neither accepted nor rejected",
-            )
-        ]
 
     status = (manifest.get("validation") or {}).get("status")
     if status != OUTCOME_ACCEPTED:

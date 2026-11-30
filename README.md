@@ -113,7 +113,9 @@ When no payload was acquired at all — a transport timeout, or an empty provide
 `accepted` is an invariant, enforced independently at both boundaries rather than trusted from the manifest:
 
 - **Writing** — an accepted snapshot must carry normalized prices, normalized RF, and the calendar. A caller that supplies partial inputs without declaring a failure gets an actionable `snapshot.incomplete_accepted` error, and nothing is published.
-- **Reopening** — `verify_snapshot` rejects any accepted manifest whose `validation.status` is not `accepted`, which carries a failure record, which omits a required normalized dataset from `files`, or which reports no observed coverage. `open_snapshot` additionally rejects an accepted snapshot that does not actually yield all three tables.
+- **Reopening** — every format 2 manifest must declare an explicit `outcome` of `accepted` or `rejected`; a missing, null, empty, or unrecognized value is rejected (`snapshot.missing_outcome`, `snapshot.invalid_outcome`) before any file-level check, so the failure is attributable to the outcome contract rather than an incidental checksum error. `verify_snapshot` then rejects any accepted manifest whose `validation.status` is not `accepted`, which carries a failure record, which omits a required normalized dataset from `files`, or which reports no observed coverage. `open_snapshot` additionally rejects an accepted snapshot that does not actually yield all three tables.
+
+  Because the outcome is mandatory, it is also the only thing that can speak for a format 2 snapshot's status: `Snapshot.status` reads `outcome` directly. The legacy `validation.status` fallback applies to format 1 alone, which predates the field. Without that restriction, stripping `outcome` and `failure` from a raw-only rejected attempt and rewriting its validation status would have presented it as accepted with no normalized data.
 
 There is no bypass: incomplete data is either an explicit rejection with a failure record, or an error. Rejected attempts may legitimately be incomplete, precisely because their failure state is explicit.
 
