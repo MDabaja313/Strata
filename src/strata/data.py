@@ -1470,7 +1470,24 @@ def normalize_risk_free(download: RawRiskFreeDownload, *, snapshot_id: str) -> R
     """
     member = download.member_name or risk_free_member_name(download.content)
     with zipfile.ZipFile(io.BytesIO(download.content)) as archive:
-        raw_text = archive.read(member).decode("utf-8-sig", errors="strict")
+        payload = archive.read(member)
+    try:
+        raw_text = payload.decode("utf-8-sig", errors="strict")
+    except UnicodeDecodeError as error:
+        _raise_if(
+            [
+                Violation(
+                    rule="unreadable_encoding",
+                    table="provider_rf",
+                    detail=(
+                        f"archive member '{member}' is not valid UTF-8 at byte "
+                        f"{error.start}: {error.reason}. The payload is preserved as "
+                        "acquisition evidence and is never decoded with replacement "
+                        "characters, which would silently corrupt observations"
+                    ),
+                )
+            ]
+        )
 
     lines = raw_text.splitlines()
     header_index = next(
@@ -1521,8 +1538,26 @@ def normalize_risk_free(download: RawRiskFreeDownload, *, snapshot_id: str) -> R
                     )
                 ]
             )
+        cell = cells[rf_position]
+        try:
+            value = float(cell)
+        except ValueError:
+            _raise_if(
+                [
+                    Violation(
+                        rule="nonnumeric_value",
+                        table="provider_rf",
+                        detail=(
+                            f"row dated {match.group(1)} holds the non-numeric "
+                            f"'{RF_SOURCE_COLUMN}' value {cell!r}; an unparseable rate is "
+                            "reported, never coerced to a number or dropped"
+                        ),
+                        keys=(match.group(1),),
+                    )
+                ]
+            )
         dates.append(match.group(1))
-        values.append(float(cells[rf_position]))
+        values.append(value)
 
     if not dates:
         _raise_if(
@@ -1540,7 +1575,18 @@ def normalize_risk_free(download: RawRiskFreeDownload, *, snapshot_id: str) -> R
     for marker in RF_SOURCE_SENTINELS:
         sentinel_mask |= published.sub(marker).abs().le(RF_SENTINEL_TOLERANCE)
 
-    session_dates = pd.to_datetime(pd.Series(dates), format="%Y%m%d")
+    try:
+        session_dates = pd.to_datetime(pd.Series(dates), format="%Y%m%d")
+    except ValueError as error:
+        _raise_if(
+            [
+                Violation(
+                    rule="invalid_session_date",
+                    table="provider_rf",
+                    detail=(f"the source carries an unparseable eight-digit date: {error}"),
+                )
+            ]
+        )
     table = pd.DataFrame(
         {
             "session_date": session_dates,
@@ -2039,6 +2085,36 @@ def write_snapshot(
             "keys": [],
             "violations": list(validation["violations"]),
         }
+
+    # An accepted snapshot must carry every required normalized dataset and must
+    # have passed the complete required validation. A caller that supplies partial
+    # inputs without declaring a failure has a defect, so this is an actionable
+    # error rather than a snapshot quietly recorded as accepted.
+    if failure_entry is None:
+        missing = [
+            name
+            for name, table in (
+                ("normalized_prices", prices),
+                ("normalized_risk_free", rates),
+                ("calendar", calendar),
+            )
+            if table is None
+        ]
+        if missing:
+            _raise_if(
+                [
+                    Violation(
+                        rule="incomplete_accepted",
+                        table="snapshot",
+                        detail=(
+                            "an accepted snapshot requires every normalized dataset; "
+                            "supply the missing tables, or declare a failure so the "
+                            "attempt is recorded as rejected"
+                        ),
+                        keys=tuple(missing),
+                    )
+                ]
+            )
     outcome = OUTCOME_REJECTED if failure_entry is not None else OUTCOME_ACCEPTED
 
     digests = _content_digests(
@@ -2226,16 +2302,33 @@ def verify_snapshot(path: Path, *, require_content_binding: bool = False) -> Map
             )
         )
 
-    files = manifest.get("files") or {}
-    if not isinstance(files, Mapping) or not files:
+    outcome = manifest.get("outcome")
+    files = manifest.get("files")
+    if not isinstance(files, Mapping):
         violations.append(
             Violation(
                 rule="missing_file_record",
                 table="snapshot",
-                detail="the manifest records no stored files",
+                detail="the manifest has no file-record block",
             )
         )
         _raise_if(violations)
+    if not files and outcome != OUTCOME_REJECTED:
+        # An empty file block is legitimate only for a rejected attempt that never
+        # acquired a payload; an accepted snapshot must store its datasets.
+        violations.append(
+            Violation(
+                rule="missing_file_record",
+                table="snapshot",
+                detail=(
+                    f"a snapshot with outcome '{outcome}' records no stored files; only a "
+                    "rejected attempt that acquired no payload may be manifest-only"
+                ),
+            )
+        )
+        _raise_if(violations)
+
+    violations.extend(_check_outcome_completeness(manifest, files))
 
     for name, record in sorted(files.items()):
         target = path / name
@@ -2265,6 +2358,8 @@ def verify_snapshot(path: Path, *, require_content_binding: bool = False) -> Map
                 )
             )
     _raise_if(violations)
+
+    violations.extend(_check_embedded_snapshot_ids(path, manifest, files))
 
     identity = manifest.get("identity") or {}
     recorded_digests = identity.get("content_digests") or {}
@@ -2342,6 +2437,110 @@ def verify_snapshot(path: Path, *, require_content_binding: bool = False) -> Map
         )
     _raise_if(violations)
     return manifest
+
+
+def _check_outcome_completeness(
+    manifest: Mapping[str, object], files: Mapping[str, object]
+) -> list[Violation]:
+    """Reject an accepted manifest that is not in fact fully validated.
+
+    Enforced independently of the writer, so an edited or hand-assembled manifest
+    cannot present incomplete inputs as accepted.
+    """
+    outcome = manifest.get("outcome")
+    if outcome is None or outcome == OUTCOME_REJECTED:
+        return []
+    violations: list[Violation] = []
+    if outcome != OUTCOME_ACCEPTED:
+        return [
+            Violation(
+                rule="unknown_outcome",
+                table="snapshot",
+                detail=f"outcome '{outcome}' is neither accepted nor rejected",
+            )
+        ]
+
+    status = (manifest.get("validation") or {}).get("status")
+    if status != OUTCOME_ACCEPTED:
+        violations.append(
+            Violation(
+                rule="incomplete_accepted",
+                table="snapshot",
+                detail=(
+                    f"an accepted snapshot cannot record validation status '{status}'; "
+                    "accepted means the complete required validation passed"
+                ),
+            )
+        )
+    if manifest.get("failure") is not None:
+        violations.append(
+            Violation(
+                rule="incomplete_accepted",
+                table="snapshot",
+                detail="an accepted snapshot cannot carry a failure record",
+            )
+        )
+    required = (
+        NORMALIZED_PRICES_PATH,
+        NORMALIZED_RISK_FREE_PATH,
+        NORMALIZED_CALENDAR_PATH,
+    )
+    absent = tuple(name for name in required if name not in files)
+    if absent:
+        violations.append(
+            Violation(
+                rule="incomplete_accepted",
+                table="snapshot",
+                detail="an accepted snapshot must record every normalized dataset",
+                keys=absent,
+            )
+        )
+    coverage = manifest.get("coverage") or {}
+    missing_coverage = tuple(name for name in ("prices", "risk_free") if coverage.get(name) is None)
+    if missing_coverage:
+        violations.append(
+            Violation(
+                rule="incomplete_accepted",
+                table="snapshot",
+                detail="an accepted snapshot must report observed coverage",
+                keys=missing_coverage,
+            )
+        )
+    return violations
+
+
+def _check_embedded_snapshot_ids(
+    path: Path, manifest: Mapping[str, object], files: Mapping[str, object]
+) -> list[Violation]:
+    """Verify each normalized table's embedded ``snapshot_id`` matches the manifest.
+
+    The ``snapshot_id`` column is excluded from the content digests to keep identity
+    derivation non-circular, so it is the one stored value the digests cannot bind.
+    Checking it directly against the manifest closes that gap without reintroducing
+    the circularity.
+    """
+    snapshot_id = manifest.get("snapshot_id")
+    violations: list[Violation] = []
+    for name in (NORMALIZED_PRICES_PATH, NORMALIZED_RISK_FREE_PATH):
+        if name not in files or not (path / name).is_file():
+            continue
+        column = pd.read_parquet(path / name, engine="pyarrow", columns=["snapshot_id"])[
+            "snapshot_id"
+        ]
+        embedded = sorted({str(value) for value in column.unique()})
+        if embedded != [str(snapshot_id)]:
+            violations.append(
+                Violation(
+                    rule="embedded_snapshot_id_mismatch",
+                    table="snapshot",
+                    detail=(
+                        f"'{name}' embeds snapshot_id values that are not exactly "
+                        f"['{snapshot_id}']"
+                    ),
+                    keys=tuple(embedded[:8]),
+                )
+            )
+    return violations
 
 
 def _observed_content_digests(path: Path, manifest: Mapping[str, object]) -> dict[str, str]:
@@ -2480,6 +2679,33 @@ def open_snapshot(
             pd.read_parquet(path / NORMALIZED_CALENDAR_PATH, engine="pyarrow")
         )
 
+    # Independent of the manifest's own claims: an accepted snapshot must actually
+    # yield every normalized dataset once reopened.
+    if manifest.get("outcome") == OUTCOME_ACCEPTED:
+        absent = tuple(
+            name
+            for name, table in (
+                (NORMALIZED_PRICES_PATH, prices),
+                (NORMALIZED_RISK_FREE_PATH, rates),
+                (NORMALIZED_CALENDAR_PATH, calendar),
+            )
+            if table is None
+        )
+        if absent:
+            _raise_if(
+                [
+                    Violation(
+                        rule="incomplete_accepted",
+                        table="snapshot",
+                        detail=(
+                            "an accepted snapshot did not yield every normalized dataset "
+                            "on reopening"
+                        ),
+                        keys=absent,
+                    )
+                ]
+            )
+
     if revalidate and prices is not None and rates is not None and calendar is not None:
         requested = (manifest.get("coverage") or {}).get("requested") or {}
         request = AcquisitionRequest(
@@ -2542,9 +2768,9 @@ def acquire_snapshot(
     try:
         prices_download = download_prices(request, downloader=downloader)
         rf_download = download_risk_free(opener=opener)
-    except BaseException as error:
-        if isinstance(error, KeyboardInterrupt | SystemExit):
-            raise
+    except Exception as error:
+        # `Exception` deliberately excludes KeyboardInterrupt and SystemExit, which
+        # must propagate rather than be recorded as a provider failure.
         return write_snapshot(
             root,
             request=request,
@@ -2566,7 +2792,12 @@ def acquire_snapshot(
         )
         parse = normalize_risk_free(rf_download, snapshot_id="pending")
         normalized_rf = restrict_sessions(parse.table, request.coverage)
-    except DataContractError as error:
+    except Exception as error:
+        # Every expected schema, decoding, conversion, and parsing failure raises
+        # DataContractError with a named rule. `Exception` is the safety net: an
+        # unforeseen parse error must still preserve the payloads already in hand
+        # rather than discard them. KeyboardInterrupt and SystemExit are not
+        # subclasses of Exception and so still propagate.
         return write_snapshot(
             root,
             request=request,

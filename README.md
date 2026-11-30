@@ -84,7 +84,9 @@ Identity and integrity are derived in one strictly linear pass, so nothing depen
 3. **`snapshot_id`** — `<retrieval instant>-v2-<16 hex>`, where the hex is a prefix of `identity_digest`, itself a digest of the format version, the retrieval instant, the source provenance (library, version, every provider option, source URL and column, request parameters, calendar identity) and `content_digest`. Two acquisitions whose retrieval metadata matches but whose contents differ therefore cannot share an identity.
 4. **`manifest_digest`** — a digest of the entire manifest except itself. Because the `files` block is inside it, every recorded SHA-256 **and byte size** is protected.
 
-`verify` checks these in order: manifest digest, then each file's SHA-256 and size, then the payload digests recomputed from the stored files, then the identity re-derived from provenance plus content. Each layer catches a different edit: changing a payload fails the file hash; changing a payload and its checksum record fails the manifest digest; doing both and re-digesting the manifest fails the content and identity digests, because the contents no longer yield the stored `snapshot_id`.
+`verify` checks these in order: manifest digest, then each file's SHA-256 and size, then each normalized table's embedded `snapshot_id`, then the payload digests recomputed from the stored files, then the identity re-derived from provenance plus content. Each layer catches a different edit: changing a payload fails the file hash; changing a payload and its checksum record fails the manifest digest; doing both and re-digesting the manifest fails the content and identity digests, because the contents no longer yield the stored `snapshot_id`.
+
+The `snapshot_id` column is the one stored value the content digests cannot bind, since excluding it is what keeps the derivation non-circular. It is therefore checked directly: every normalized table must embed exactly the manifest's `snapshot_id`, so re-tagging rows is rejected even when the file checksums and the manifest digest have both been recomputed to match.
 
 This is reliable content binding and tamper detection, **not authentication**. An actor able to rewrite the whole directory — payloads, manifest and directory name together — can still produce a self-consistent snapshot. The digests are reproducible for a fixed environment, which is the standard `docs/architecture.md` declares, not a claim of stability across arbitrary pandas versions.
 
@@ -101,6 +103,19 @@ Acquisition evidence is preserved before anything can discard it. The provider t
 | `normalized_validation` | normalization succeeded; the data contracts rejected the result | present |
 
 A rejected attempt never fabricates a normalized table: its missing tables are absent from disk, absent from the manifest's `files`, and `None` when reopened, with `validation.status` recorded as `not_evaluated`. Rejected attempts get the same content-bound identity and verify offline like any other, and they never overwrite an existing vintage.
+
+Expected schema, decoding, conversion, and parsing failures all raise a named rule so the recorded failure is actionable — `provider_rf.nonnumeric_value` for an unparseable rate, `provider_rf.unreadable_encoding` for a payload that is not valid UTF-8 (never decoded with replacement characters, which would silently corrupt observations), `provider_rf.invalid_session_date`, `provider_rf.unexpected_schema`, `provider_prices.unexpected_schema`. A broad `except Exception` at the acquisition boundary is the safety net so an unforeseen parse error still preserves the payloads already in hand; `KeyboardInterrupt` and `SystemExit` are not subclasses of `Exception` and so always propagate rather than being recorded as a provider failure.
+
+When no payload was acquired at all — a transport timeout, or an empty provider response — the attempt is **manifest-only**: `files` is empty, and verification accepts that state for a rejected attempt while still checking its identity, manifest integrity, provenance, and structured failure record. An accepted snapshot may never be manifest-only.
+
+### Accepted means fully validated
+
+`accepted` is an invariant, enforced independently at both boundaries rather than trusted from the manifest:
+
+- **Writing** — an accepted snapshot must carry normalized prices, normalized RF, and the calendar. A caller that supplies partial inputs without declaring a failure gets an actionable `snapshot.incomplete_accepted` error, and nothing is published.
+- **Reopening** — `verify_snapshot` rejects any accepted manifest whose `validation.status` is not `accepted`, which carries a failure record, which omits a required normalized dataset from `files`, or which reports no observed coverage. `open_snapshot` additionally rejects an accepted snapshot that does not actually yield all three tables.
+
+There is no bypass: incomplete data is either an explicit rejection with a failure record, or an error. Rejected attempts may legitimately be incomplete, precisely because their failure state is explicit.
 
 ### Data use
 
