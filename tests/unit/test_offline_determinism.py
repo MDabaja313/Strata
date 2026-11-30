@@ -46,6 +46,16 @@ import pandas as pd
 from strata import data
 
 fixtures = sys.argv[1]
+
+import io
+import zipfile
+
+_rf_buffer = io.BytesIO()
+with zipfile.ZipFile(_rf_buffer, "w") as _archive:
+    with open(fixtures + "/ff_daily_factors_sample.csv", encoding="utf-8") as _handle:
+        _archive.writestr("F-F_Research_Data_Factors_daily.CSV", _handle.read())
+rf_archive_bytes = _rf_buffer.getvalue()
+
 calendar = data.build_session_calendar("2009-11-20", "2010-02-05")
 window = data.CoverageWindow(
     required_start=pd.Timestamp("2009-12-22"),
@@ -98,12 +108,77 @@ def _digest(frame):
     ).hexdigest()
 
 
+# STR-004: freezing and reopening a snapshot must also need no network access.
+import tempfile
+
+snapshot_root = tempfile.mkdtemp(prefix="strata_offline_")
+provider = pd.DataFrame(
+    {
+        ("SPY", "Close"): [100.0, 101.0],
+        ("SPY", "Adj Close"): [99.0, 100.0],
+        ("SPY", "Dividends"): [0.0, 0.0],
+        ("SPY", "Stock Splits"): [0.0, 0.0],
+    },
+    index=pd.DatetimeIndex([pd.Timestamp("2009-12-30"), pd.Timestamp("2009-12-31")]),
+)
+provider.columns = pd.MultiIndex.from_tuples(provider.columns)
+snapshot_request = data.AcquisitionRequest(
+    tickers=("SPY",),
+    start=pd.Timestamp("2009-12-30"),
+    end=pd.Timestamp("2009-12-31"),
+)
+snapshot = data.write_snapshot(
+    snapshot_root,
+    request=snapshot_request,
+    prices_download=data.RawPriceDownload(
+        frame=provider,
+        request=snapshot_request,
+        options=dict(data.YFINANCE_DOWNLOAD_OPTIONS),
+        library="yfinance",
+        library_version="offline-probe",
+        retrieved_at=pd.Timestamp("2026-11-30 00:00:00", tz="UTC"),
+    ),
+    rf_download=data.RawRiskFreeDownload(
+        content=rf_archive_bytes,
+        url=data.RF_SOURCE_URL,
+        retrieved_at=pd.Timestamp("2026-11-30 00:00:01", tz="UTC"),
+    ),
+    calendar=calendar,
+    normalized_prices=data.drop_provider_absent_sessions(
+        data.normalize_prices(
+            data.RawPriceDownload(
+                frame=provider,
+                request=snapshot_request,
+                options=dict(data.YFINANCE_DOWNLOAD_OPTIONS),
+                library="yfinance",
+                library_version="offline-probe",
+                retrieved_at=pd.Timestamp("2026-11-30 00:00:00", tz="UTC"),
+            ),
+            snapshot_id="pending",
+        )
+    ),
+    normalized_risk_free=data.restrict_sessions(
+        data.normalize_risk_free(
+            data.RawRiskFreeDownload(
+                content=rf_archive_bytes,
+                url=data.RF_SOURCE_URL,
+                retrieved_at=pd.Timestamp("2026-11-30 00:00:01", tz="UTC"),
+            ),
+            snapshot_id="pending",
+        ).table,
+        snapshot_request.coverage,
+    ),
+)
+reopened = data.open_snapshot(snapshot.path)
+assert reopened.snapshot_id == snapshot.snapshot_id
+
 print("OFFLINE_OK")
 print(_digest(calendar))
 print(_digest(prices.table))
 print(_digest(rates.table))
 print(prices.snapshot_id, rates.snapshot_id)
 print(rejected)
+print(snapshot.snapshot_id, reopened.status)
 """
 
 
@@ -124,6 +199,12 @@ def test_validation_runs_with_all_network_access_blocked():
     lines = _run()
     assert lines[4] == "synthetic-str003-prices synthetic-str003-rf"
     assert lines[5] == "daily_prices.unique_key"
+
+
+def test_snapshot_freeze_and_reopen_need_no_network():
+    snapshot_id, status = _run()[6].split()
+    assert snapshot_id.startswith("20261130T000000Z-v2-")
+    assert status == "accepted"
 
 
 def test_validation_results_are_identical_across_processes():
