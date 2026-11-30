@@ -113,6 +113,9 @@ PROVIDER_BASES: dict[str, float] = {
     "XLY": 28.0,
     "SPY": 111.0,
 }
+# Pinned so archive bytes are reproducible across builds.
+ARCHIVE_TIMESTAMP = (2026, 1, 1, 0, 0, 0)
+
 PROVIDER_DIVIDENDS: dict[tuple[str, str], float] = {("XLB", "2009-12-23"): 0.42}
 PROVIDER_SPLITS: dict[tuple[str, str], float] = {("XLE", "2010-01-04"): 2.0}
 # Fields yfinance returns with auto_adjust=False and actions=True.
@@ -174,13 +177,20 @@ def build_french_archive(
     member_name: str = "F-F_Research_Data_Factors_daily.CSV",
     extra_members: Mapping[str, str] | None = None,
 ) -> bytes:
-    """Zip a committed French-format CSV fixture into provider archive bytes."""
+    """Zip a committed French-format CSV fixture into provider archive bytes.
+
+    Member timestamps are pinned, because ``writestr`` otherwise stamps each member
+    with the current clock to one-second resolution: two builds either side of a
+    second boundary would then differ, making the archive bytes, and every digest
+    derived from them, non-deterministic.
+    """
     text = (FIXTURES / fixture_name).read_text(encoding="utf-8")
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
-        archive.writestr(member_name, text)
-        for name, content in (extra_members or {}).items():
-            archive.writestr(name, content)
+        for name, content in ((member_name, text), *(extra_members or {}).items()):
+            info = zipfile.ZipInfo(filename=name, date_time=ARCHIVE_TIMESTAMP)
+            info.compress_type = zipfile.ZIP_DEFLATED
+            archive.writestr(info, content)
     return buffer.getvalue()
 
 
@@ -224,3 +234,107 @@ def rf_download(french_archive) -> data.RawRiskFreeDownload:
         url=data.RF_SOURCE_URL,
         retrieved_at=pd.Timestamp("2026-11-30 12:00:05", tz="UTC"),
     )
+
+
+# ---------------------------------------------------------------------------
+# STR-005 synthetic price builders
+# ---------------------------------------------------------------------------
+
+# A span long enough that a January 2010 decision has all twelve monthly anchors
+# (back to December 2008) and 252 trailing daily closes.
+FEATURE_CALENDAR_START = "2008-11-01"
+FEATURE_CALENDAR_END = "2010-04-30"
+
+
+def synthetic_prices(
+    calendar: pd.DataFrame,
+    *,
+    tickers: Sequence[str],
+    close_fn: Callable[[str, pd.Timestamp, int], float],
+    snapshot_id: str = "synthetic-str005",
+) -> pd.DataFrame:
+    """Build a ``daily_prices`` table over every session of ``calendar``.
+
+    ``close_fn(ticker, session, index)`` supplies the adjusted close; ``index`` is the
+    0-based position of the session within the calendar. Raw close follows the
+    STR-003 fixture convention of 5% above adjusted, and corporate-action fields are
+    the provider's ``0.0``-means-no-action encoding, so the table satisfies the
+    STR-003 contracts without any of those values mattering to STR-005.
+    """
+    sessions = data.session_index(calendar)
+    rows: list[dict[str, object]] = []
+    for ticker in tickers:
+        for index, session in enumerate(sessions):
+            adjusted = float(close_fn(ticker, session, index))
+            rows.append(
+                {
+                    "ticker": ticker,
+                    "session_date": session,
+                    "raw_close": round(adjusted * 1.05, 6),
+                    "adjusted_close": adjusted,
+                    "dividend": 0.0,
+                    "split_ratio": 0.0,
+                    "snapshot_id": snapshot_id,
+                }
+            )
+    frame = pd.DataFrame(rows, columns=list(data.DAILY_PRICES_COLUMNS))
+    frame["ticker"] = frame["ticker"].astype(object)
+    frame["snapshot_id"] = frame["snapshot_id"].astype(object)
+    frame["session_date"] = frame["session_date"].astype(data.SESSION_DATE_DTYPE)
+    for column in ("raw_close", "adjusted_close", "dividend", "split_ratio"):
+        frame[column] = frame[column].astype("float64")
+    return frame
+
+
+def monthly_ladder_close(base: float = 100.0, base_month: str = "2008-11") -> Callable[..., float]:
+    """A close that is constant within each month and doubles at each month boundary.
+
+    Prices depending only on the calendar month make every monthly feature exactly
+    hand-derivable: ``P[t-k]`` is ``base * 2 ** (i - k)``, so each ratio is a power of
+    two and is exact in binary floating point. The magnitudes are deliberately
+    unrealistic; what matters is that an off-by-one month is unmistakable.
+    """
+    anchor = pd.Period(base_month, freq="M")
+
+    def close(ticker: str, session: pd.Timestamp, index: int) -> float:
+        offset = (pd.Period(session, freq="M") - anchor).n
+        return base * (2.0**offset)
+
+    return close
+
+
+def step_close(step_session: str, step_ratio: float, base: float = 100.0) -> Callable[..., float]:
+    """A flat close that steps once, on ``step_session``, and stays at the new level.
+
+    Exactly one of the 63 daily returns in a window ending after the step is
+    non-zero, which makes the sample volatility exactly derivable by hand.
+    """
+    boundary = pd.Timestamp(step_session)
+
+    def close(ticker: str, session: pd.Timestamp, index: int) -> float:
+        return base * step_ratio if session >= boundary else base
+
+    return close
+
+
+def spike_close(
+    spike_session: str, spike_level: float, base: float = 100.0
+) -> Callable[..., float]:
+    """A flat close with a single one-session spike, for the trailing-high window."""
+    peak = pd.Timestamp(spike_session)
+
+    def close(ticker: str, session: pd.Timestamp, index: int) -> float:
+        return spike_level if session == peak else base
+
+    return close
+
+
+@pytest.fixture(scope="session")
+def feature_calendar() -> pd.DataFrame:
+    """A pinned calendar long enough for January 2010 feature warm-up."""
+    return data.build_session_calendar(FEATURE_CALENDAR_START, FEATURE_CALENDAR_END)
+
+
+@pytest.fixture
+def price_builder() -> Callable[..., pd.DataFrame]:
+    return synthetic_prices
