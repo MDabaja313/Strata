@@ -84,11 +84,14 @@ Feature and label access are separable, as the data dictionary requires. `predic
 `training_split(features, labels, prediction_month=...)` returns a `TrainingSplit` holding the eligible training features, the matching eligible labels, the prediction month's nine feature rows, the eligible month IDs, the latest eligible `label_available_at`, and the eligibility trace. A month enters training only when **all** of the following hold, in instants rather than calendar labels:
 
 1. `label_available_at < feature_asof(prediction_month)` -- strictly earlier; an equal instant is **not** eligible, because at the cutoff the exit close has only just been observed;
-2. its entry month precedes the prediction month;
-3. its six feature values are finite;
-4. its complete nine-ETF cohort is present in both tables.
+2. its own `feature_asof < feature_asof(prediction_month)`, so its predictors were themselves computable before the prediction cutoff;
+3. its entry month precedes the prediction month;
+4. its six feature values are finite;
+5. its complete nine-ETF cohort is present in both tables.
 
-All nine rows of a month are admitted or excluded together. Timestamps are compared as UTC instants, so the same instant written in another offset decides identically, and the 18:00 America/New_York cutoff moves with daylight saving time without any special case.
+Both halves of availability are enforced: a matured label does not admit a cohort whose own features postdate the cutoff. All nine rows of a month are admitted or excluded together. Timestamps are compared as UTC instants, so the same instant written in another offset decides identically, and the 18:00 America/New_York cutoff moves with daylight saving time without any special case.
+
+A caller's pandas index is incidental data and is never used to identify a row: concatenated monthly cohorts that each repeat indexes 0-8 are valid input, and no public function requires a reset index. `(ticker, entry_month)` is the identity, and it is validated.
 
 `TrainingSplit.training_predictors()` and `prediction_predictors()` return model inputs through STR-005's `predictor_matrix`, so a label cannot reach a fit through this path; `training_targets()` returns the labels row-aligned with the training predictors. The prediction batch needs no prediction-period label: an unresolved label never blocks constructing it.
 
@@ -109,7 +112,9 @@ Six of the 124 trace rows for the January 2010 and February 2010 refits, with in
 
 At the January 2010 cutoff of 2009-12-31 18:00 EST the eligible set is the January 2000 through November 2009 cohorts: **119 months, 1,071 observations**, with the latest eligible label available 2009-12-01 18:00 EST. The February 2010 refit uses the 2010-01-29 18:00 EST cutoff, which admits December 2009 and makes **120 months, 1,080 observations**, while January 2010's label -- available 2010-02-01 -- remains excluded. The window therefore expands as labels mature, with no fixed one- or two-month gap assumed anywhere.
 
-If a month's label does not exist in the supplied vintage at all, it is excluded as `label_unresolved` instead. Either way it stays out of training and the reason is in the trace.
+If a month's label does not exist in the supplied vintage at all, it is excluded as `label_unresolved` instead, and the trace carries `NaT` in its place. Either way it stays out of training and the reason is in the trace. A label cohort that *is* supplied but carries an absent timestamp is a different thing: that is malformed data and raises, rather than being reported as unresolved or immature.
+
+With `allow_empty_training=True`, a correctly typed but genuinely empty label table is also accepted -- the state before any cohort's exit has resolved. The prediction features are returned, the training tables are empty but correctly typed, there are no training months, the latest eligible timestamp is `None`, and the trace reports the whole history as `label_unresolved`. The schema is still validated, so a malformed table fails whether it is empty or not.
 
 ### Maturity is traced; invalid data is an error
 
@@ -122,7 +127,9 @@ Legitimate ineligibility and invalid data are deliberately different outcomes. A
 | `features.nonfinite_value` / `labels.nonfinite_value` | a missing or infinite feature or label value |
 | `features.inconsistent_month_metadata` / `labels.inconsistent_month_metadata` | two cutoffs, or two availability instants, inside one month |
 | `features.naive_timestamp` / `labels.naive_timestamp` | a timestamp column without a timezone, which cannot express an instant |
-| `features.month_label_dtype` / `features.unnormalized_month` | an `entry_month` that is not a timezone-naive month label |
+| `features.missing_timestamp` / `labels.missing_timestamp` | an absent (`NaT`) required decision timestamp, on one row or on a whole cohort, naming each offending ticker, month and column |
+| `features.month_label_dtype` / `features.unnormalized_month` / `features.missing_month_label` | an `entry_month` that is not a present, timezone-naive month label |
+| `splits.feature_not_available_at_cutoff` | an earlier month whose own `feature_asof` is at or after the prediction cutoff, which the pinned calendar makes impossible |
 | `observations.shared_timestamp_conflict` | features and labels disagreeing on a month's `entry_session` or `execution_at` |
 | `splits.prediction_cohort_missing` | a prediction month without a complete nine-ETF feature cohort |
 | `splits.no_eligible_training_month` | nothing eligible at the cutoff, unless `allow_empty_training=True` |

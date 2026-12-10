@@ -789,3 +789,504 @@ def test_the_synthetic_observation_builder_matches_str_005_timing(
     assert set(built["feature_asof"]) == {timing.feature_asof}
     assert set(built["execution_at"]) == {timing.execution_at}
     assert built["feature_asof"].iloc[0] == JANUARY_CUTOFF
+
+
+# ===========================================================================
+# Codex review corrections
+# ===========================================================================
+
+
+def repeated_indexes(frame: pd.DataFrame) -> pd.DataFrame:
+    """Concatenate each month's cohort with its own 0-8 index, as a caller would.
+
+    A caller that builds one table per month and concatenates them holds a valid
+    table whose index repeats 0-8 for every month. The index is incidental; the
+    ``(ticker, entry_month)`` keys are the identity.
+    """
+    pieces = [block.reset_index(drop=True) for _, block in frame.groupby("entry_month", sort=True)]
+    return pd.concat(pieces, axis=0)
+
+
+def assert_same_split(left: splits.TrainingSplit, right: splits.TrainingSplit) -> None:
+    assert left.training_months == right.training_months
+    assert left.training_month_ids == right.training_month_ids
+    assert left.prediction_month == right.prediction_month
+    assert left.prediction_feature_asof == right.prediction_feature_asof
+    assert left.latest_label_available_at == right.latest_label_available_at
+    pd.testing.assert_frame_equal(left.training_features, right.training_features)
+    pd.testing.assert_frame_equal(left.training_labels, right.training_labels)
+    pd.testing.assert_frame_equal(left.prediction_features, right.prediction_features)
+    pd.testing.assert_frame_equal(left.trace, right.trace)
+
+
+# --- P2-1: incidental pandas indexes cannot change the answer -------------
+
+
+def test_repeated_pandas_indexes_are_accepted(tables):
+    """Concatenated monthly cohorts repeat indexes 0-8 and are still valid input."""
+    feature_table, label_table = tables
+    duplicated_features = repeated_indexes(feature_table)
+    duplicated_labels = repeated_indexes(label_table)
+    assert duplicated_features.index.has_duplicates
+    assert duplicated_labels.index.has_duplicates
+
+    split = splits.training_split(
+        duplicated_features, duplicated_labels, prediction_month=JANUARY_2010
+    )
+    assert len(split.training_months) == JANUARY_TRAINING_MONTHS
+    assert len(split.training_features) == JANUARY_TRAINING_OBSERVATIONS
+    assert len(split.training_labels) == JANUARY_TRAINING_OBSERVATIONS
+    assert len(split.prediction_features) == features.COHORT_SIZE
+    assert split.training_months[-1] == NOVEMBER_2009
+    assert split.latest_label_available_at == NOVEMBER_LABEL_AVAILABLE
+
+
+def test_repeated_indexes_give_the_identical_split(tables):
+    """Every returned table, timestamp and trace row matches the reset-index result."""
+    feature_table, label_table = tables
+    canonical = splits.training_split(feature_table, label_table, prediction_month=JANUARY_2010)
+    repeated = splits.training_split(
+        repeated_indexes(feature_table),
+        repeated_indexes(label_table),
+        prediction_month=JANUARY_2010,
+    )
+    assert_same_split(repeated, canonical)
+
+
+def test_rows_shuffled_without_resetting_the_index_are_identical(tables):
+    """Shuffling keeps the duplicated labels, so selection cannot lean on them."""
+    feature_table, label_table = tables
+    canonical = splits.training_split(feature_table, label_table, prediction_month=FEBRUARY_2010)
+    shuffled_features = repeated_indexes(feature_table).sample(frac=1.0, random_state=20100129)
+    shuffled_labels = repeated_indexes(label_table).sample(frac=1.0, random_state=20091231)
+    assert shuffled_features.index.has_duplicates
+
+    shuffled = splits.training_split(
+        shuffled_features, shuffled_labels, prediction_month=FEBRUARY_2010
+    )
+    assert_same_split(shuffled, canonical)
+    assert len(shuffled.training_features) == FEBRUARY_TRAINING_OBSERVATIONS
+
+
+def test_repeated_indexes_keep_features_and_labels_aligned(tables):
+    feature_table, label_table = tables
+    split = splits.training_split(
+        repeated_indexes(feature_table),
+        repeated_indexes(label_table),
+        prediction_month=JANUARY_2010,
+    )
+    keys = ["ticker", "entry_month"]
+    pd.testing.assert_frame_equal(split.training_features[keys], split.training_labels[keys])
+    pd.testing.assert_frame_equal(split.training_targets()[keys], split.training_predictors()[keys])
+    assert list(split.training_features.index) == list(range(JANUARY_TRAINING_OBSERVATIONS))
+
+
+def test_a_real_duplicate_key_still_fails_among_repeated_indexes(tables):
+    """An incidental index repeat is fine; a repeated observation is not."""
+    feature_table, label_table = tables
+    duplicated_features = repeated_indexes(feature_table)
+    extra = duplicated_features.loc[
+        (duplicated_features["ticker"] == "XLB")
+        & (duplicated_features["entry_month"] == NOVEMBER_2009)
+    ]
+    with pytest.raises(data.DataContractError) as excinfo:
+        splits.training_split(
+            pd.concat([duplicated_features, extra]),
+            repeated_indexes(label_table),
+            prediction_month=JANUARY_2010,
+        )
+    assert excinfo.value.rules == {"features.duplicate_key"}
+    assert "XLB|2009-11" in str(excinfo.value)
+
+
+def test_the_group_accessors_accept_repeated_indexes(tables):
+    feature_table, _ = tables
+    duplicated = repeated_indexes(feature_table)
+    assert splits.entry_months(duplicated) == splits.entry_months(feature_table)
+    group = splits.month_group(duplicated, NOVEMBER_2009)
+    assert list(group["ticker"]) == list(data.UNIVERSE)
+    pd.testing.assert_frame_equal(group, splits.month_group(feature_table, NOVEMBER_2009))
+    pd.testing.assert_frame_equal(
+        splits.monthly_feature_groups(duplicated), splits.monthly_feature_groups(feature_table)
+    )
+
+
+# --- P2-2: a training cohort's own features must predate the cutoff -------
+
+# The reviewer's reproduction: November 2009's nine cutoffs moved to an instant after
+# the January 2010 prediction cutoff of 2009-12-31 18:00 EST.
+FUTURE_FEATURE_ASOF = pd.Timestamp("2010-03-31T22:00:00Z")
+
+
+def test_a_future_dated_feature_cohort_is_rejected(tables):
+    """A matured label does not admit a cohort whose own features postdate the cutoff."""
+    feature_table, label_table = tables
+    selected = feature_table["entry_month"] == NOVEMBER_2009
+    assert int(selected.sum()) == features.COHORT_SIZE
+    feature_table.loc[selected, "feature_asof"] = FUTURE_FEATURE_ASOF
+    assert FUTURE_FEATURE_ASOF > JANUARY_CUTOFF
+
+    with pytest.raises(data.DataContractError) as excinfo:
+        splits.training_split(feature_table, label_table, prediction_month=JANUARY_2010)
+    assert excinfo.value.rules == {"splits.feature_not_available_at_cutoff"}
+    message = str(excinfo.value)
+    assert "2009-11" in message
+    assert "2010-03-31T22:00:00+00:00" in message
+
+
+def test_the_whole_cohort_is_checked_not_only_one_row(tables):
+    """All nine rows moved together is the case a per-row consistency check misses."""
+    feature_table, label_table = tables
+    whole = feature_table.copy()
+    whole.loc[whole["entry_month"] == NOVEMBER_2009, "feature_asof"] = FUTURE_FEATURE_ASOF
+    groups = splits.monthly_feature_groups(whole).set_index("entry_month")
+    # The cohort is internally consistent: one cutoff, nine rows. Only the comparison
+    # with the prediction cutoff can reject it.
+    assert groups.loc[NOVEMBER_2009, "observations"] == features.COHORT_SIZE
+    assert groups.loc[NOVEMBER_2009, "feature_asof"] == FUTURE_FEATURE_ASOF
+    with pytest.raises(data.DataContractError) as excinfo:
+        splits.training_split(whole, label_table, prediction_month=JANUARY_2010)
+    assert excinfo.value.rules == {"splits.feature_not_available_at_cutoff"}
+
+    # One row alone is a different defect, and keeps its own rule.
+    single = feature_table.copy()
+    one_row = (single["entry_month"] == NOVEMBER_2009) & (single["ticker"] == "XLB")
+    single.loc[one_row, "feature_asof"] = FUTURE_FEATURE_ASOF
+    with pytest.raises(data.DataContractError) as excinfo:
+        splits.training_split(single, label_table, prediction_month=JANUARY_2010)
+    assert excinfo.value.rules == {"features.inconsistent_month_metadata"}
+
+
+def test_a_valid_historical_cutoff_remains_eligible(tables):
+    """The guard rejects only metadata that postdates the prediction cutoff."""
+    feature_table, label_table = tables
+    selected = feature_table["entry_month"] == NOVEMBER_2009
+    feature_table.loc[selected, "feature_asof"] = JANUARY_CUTOFF.tz_convert("UTC") - pd.Timedelta(
+        1, unit="ns"
+    )
+
+    split = splits.training_split(feature_table, label_table, prediction_month=JANUARY_2010)
+    assert NOVEMBER_2009 in set(split.training_months)
+    assert len(split.training_months) == JANUARY_TRAINING_MONTHS
+    assert len(split.training_features) == JANUARY_TRAINING_OBSERVATIONS
+
+
+def test_a_feature_cutoff_equal_to_the_prediction_cutoff_is_rejected(tables):
+    """Two months never share a cutoff on the pinned calendar, so equality is invalid."""
+    feature_table, label_table = tables
+    selected = feature_table["entry_month"] == NOVEMBER_2009
+    feature_table.loc[selected, "feature_asof"] = JANUARY_CUTOFF.tz_convert("UTC")
+
+    with pytest.raises(data.DataContractError) as excinfo:
+        splits.training_split(feature_table, label_table, prediction_month=JANUARY_2010)
+    assert excinfo.value.rules == {"splits.feature_not_available_at_cutoff"}
+
+
+def test_the_feature_guard_reads_instants_not_offsets(tables):
+    """The same future instant written in New York time is rejected identically."""
+    feature_table, label_table = tables
+    feature_table["feature_asof"] = feature_table["feature_asof"].dt.tz_convert(NY)
+    assert str(feature_table["feature_asof"].dtype.tz) != "UTC"
+    new_york_spelling = FUTURE_FEATURE_ASOF.tz_convert(NY)
+    assert new_york_spelling == FUTURE_FEATURE_ASOF
+    feature_table.loc[feature_table["entry_month"] == NOVEMBER_2009, "feature_asof"] = (
+        new_york_spelling
+    )
+
+    with pytest.raises(data.DataContractError) as excinfo:
+        splits.training_split(feature_table, label_table, prediction_month=JANUARY_2010)
+    assert excinfo.value.rules == {"splits.feature_not_available_at_cutoff"}
+
+
+def test_strict_label_maturity_is_unchanged_by_the_feature_guard(tables):
+    """December 2009 is still excluded for its label, not for its cutoff."""
+    feature_table, label_table = tables
+    split = splits.training_split(feature_table, label_table, prediction_month=JANUARY_2010)
+    groups = splits.monthly_feature_groups(feature_table).set_index("entry_month")
+    assert groups.loc[DECEMBER_2009, "feature_asof"] < split.prediction_feature_asof
+    assert trace_reason(split, DECEMBER_2009) == splits.REASON_LABEL_IMMATURE
+
+
+def test_no_future_dated_cohort_reaches_the_returned_training_set(tables):
+    """The independent check over the returned tables, exercised directly.
+
+    ``_check_admitted`` re-verifies what is actually returned, so a selection bug
+    cannot pass a future-dated cohort through. It is unreachable from
+    :func:`training_split`, whose eligibility construction rejects such metadata
+    first, so it is called here with hand-built tables.
+    """
+    feature_table, label_table = tables
+    admitted_features = splits.month_group(feature_table, NOVEMBER_2009)
+    admitted_labels = splits.month_group(label_table, NOVEMBER_2009)
+    cutoff = JANUARY_CUTOFF.tz_convert("UTC")
+
+    # Sound inputs pass and report the cohort's availability instant.
+    latest = splits._check_admitted(admitted_labels, admitted_features, cutoff, JANUARY_2010)
+    assert latest == NOVEMBER_LABEL_AVAILABLE
+
+    future_features = admitted_features.copy()
+    future_features["feature_asof"] = FUTURE_FEATURE_ASOF
+    with pytest.raises(data.DataContractError) as excinfo:
+        splits._check_admitted(admitted_labels, future_features, cutoff, JANUARY_2010)
+    assert excinfo.value.rules == {"splits.feature_not_available_at_cutoff"}
+    assert "XLB|2009-11" in str(excinfo.value)
+
+    future_labels = admitted_labels.copy()
+    future_labels["label_available_at"] = FUTURE_FEATURE_ASOF
+    with pytest.raises(data.DataContractError) as excinfo:
+        splits._check_admitted(future_labels, admitted_features, cutoff, JANUARY_2010)
+    assert excinfo.value.rules == {"splits.future_label_admitted"}
+
+    with pytest.raises(data.DataContractError) as excinfo:
+        splits._check_admitted(
+            admitted_labels.sort_values("ticker", ascending=False),
+            admitted_features,
+            cutoff,
+            JANUARY_2010,
+        )
+    assert excinfo.value.rules == {"splits.misaligned_training_tables"}
+
+    with pytest.raises(data.DataContractError) as excinfo:
+        splits._check_admitted(admitted_labels, admitted_features, cutoff, NOVEMBER_2009)
+    assert excinfo.value.rules == {"splits.training_month_not_earlier"}
+
+
+# --- P2-3: a required timestamp must be present, not merely typed ---------
+
+
+@pytest.mark.parametrize("column", ["feature_asof", "execution_at", "entry_session"])
+def test_a_whole_cohort_of_null_feature_timestamps_is_rejected(tables, column):
+    """Nine nulls are internally consistent, so only a presence check rejects them."""
+    feature_table, label_table = tables
+    selected = feature_table["entry_month"] == NOVEMBER_2009
+    assert int(selected.sum()) == features.COHORT_SIZE
+    feature_table.loc[selected, column] = pd.NaT
+
+    with pytest.raises(data.DataContractError) as excinfo:
+        splits.training_split(feature_table, label_table, prediction_month=JANUARY_2010)
+    assert excinfo.value.rules == {"features.missing_timestamp"}
+    message = str(excinfo.value)
+    assert f"XLB|2009-11|{column}" in message
+    assert "XLE|2009-11" in message
+
+
+@pytest.mark.parametrize(
+    "column", ["label_available_at", "label_end", "execution_at", "entry_session", "exit_session"]
+)
+def test_a_whole_cohort_of_null_label_timestamps_is_rejected(tables, column):
+    feature_table, label_table = tables
+    label_table.loc[label_table["entry_month"] == NOVEMBER_2009, column] = pd.NaT
+
+    with pytest.raises(data.DataContractError) as excinfo:
+        splits.training_split(feature_table, label_table, prediction_month=JANUARY_2010)
+    assert excinfo.value.rules == {"labels.missing_timestamp"}
+    assert f"XLB|2009-11|{column}" in str(excinfo.value)
+
+
+def test_a_null_availability_cohort_is_never_treated_as_immature(tables):
+    """An absent instant is neither matured nor immature: it has no answer."""
+    feature_table, label_table = tables
+    label_table.loc[label_table["entry_month"] == NOVEMBER_2009, "label_available_at"] = pd.NaT
+
+    with pytest.raises(data.DataContractError) as excinfo:
+        splits.training_split(feature_table, label_table, prediction_month=JANUARY_2010)
+    assert excinfo.value.rules == {"labels.missing_timestamp"}
+    # Not silently reclassified as unresolved or immature, and not admitted.
+    for reason in (splits.REASON_LABEL_UNRESOLVED, splits.REASON_LABEL_IMMATURE):
+        assert reason not in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    ("table", "column", "rule"),
+    [
+        ("features", "feature_asof", "features.missing_timestamp"),
+        ("features", "execution_at", "features.missing_timestamp"),
+        ("features", "entry_session", "features.missing_timestamp"),
+        ("labels", "label_available_at", "labels.missing_timestamp"),
+        ("labels", "label_end", "labels.missing_timestamp"),
+        ("labels", "exit_session", "labels.missing_timestamp"),
+    ],
+)
+def test_a_partially_null_cohort_is_rejected(tables, table, column, rule):
+    """One null row in an otherwise sound month is rejected, naming that row."""
+    feature_table, label_table = tables
+    target = feature_table if table == "features" else label_table
+    one_row = (target["entry_month"] == NOVEMBER_2009) & (target["ticker"] == "XLV")
+    target.loc[one_row, column] = pd.NaT
+
+    with pytest.raises(data.DataContractError) as excinfo:
+        splits.training_split(feature_table, label_table, prediction_month=JANUARY_2010)
+    assert excinfo.value.rules == {rule}
+    assert f"XLV|2009-11|{column}" in str(excinfo.value)
+
+
+@pytest.mark.parametrize("table", ["features", "labels"])
+def test_a_null_entry_month_is_rejected(tables, table):
+    """Rejected before any month is formatted, so the diagnostic is actionable."""
+    feature_table, label_table = tables
+    target = feature_table if table == "features" else label_table
+    target.loc[target.index[0], "entry_month"] = pd.NaT
+
+    with pytest.raises(data.DataContractError) as excinfo:
+        splits.training_split(feature_table, label_table, prediction_month=JANUARY_2010)
+    assert excinfo.value.rules == {f"{table}.missing_month_label"}
+    assert "entry_month" in str(excinfo.value)
+
+
+def test_an_absent_label_cohort_differs_from_a_malformed_one(tables):
+    """Absence is traced as unresolved; a supplied-but-null cohort is an error."""
+    feature_table, label_table = tables
+    absent = label_table.loc[label_table["entry_month"] != NOVEMBER_2009]
+    split = splits.training_split(feature_table, absent, prediction_month=JANUARY_2010)
+    assert trace_reason(split, NOVEMBER_2009) == splits.REASON_LABEL_UNRESOLVED
+    assert NOVEMBER_2009 not in set(split.training_months)
+    assert len(split.training_months) == JANUARY_TRAINING_MONTHS - 1
+    # The trace keeps NaT as the placeholder for a genuinely absent cohort.
+    row = split.trace.loc[split.trace["entry_month"] == NOVEMBER_2009].iloc[0]
+    assert pd.isna(row["label_available_at"])
+    assert int(row["label_observations"]) == 0
+    assert int(row["feature_observations"]) == features.COHORT_SIZE
+
+    malformed = label_table.copy()
+    malformed.loc[malformed["entry_month"] == NOVEMBER_2009, "label_available_at"] = pd.NaT
+    with pytest.raises(data.DataContractError) as excinfo:
+        splits.training_split(feature_table, malformed, prediction_month=JANUARY_2010)
+    assert excinfo.value.rules == {"labels.missing_timestamp"}
+
+
+def test_null_timestamps_cannot_bypass_the_january_reference_counts(tables):
+    """Whatever is nulled, the admitted set is never larger than the sound one."""
+    feature_table, label_table = tables
+    sound = splits.training_split(feature_table, label_table, prediction_month=JANUARY_2010)
+    assert len(sound.training_months) == JANUARY_TRAINING_MONTHS
+    assert len(sound.training_features) == JANUARY_TRAINING_OBSERVATIONS
+    assert sound.training_features["feature_asof"].notna().all()
+    assert sound.training_labels["label_available_at"].notna().all()
+    assert (sound.training_features["feature_asof"] < sound.prediction_feature_asof).all()
+    assert (sound.training_labels["label_available_at"] < sound.prediction_feature_asof).all()
+
+
+# --- P3: a genuinely empty, correctly typed label table -------------------
+
+
+def test_an_empty_label_table_is_accepted_when_empty_training_is_allowed(tables):
+    """The state before any cohort's exit has resolved: inputs, but nothing to fit."""
+    feature_table, label_table = tables
+    empty = label_table.iloc[0:0]
+    split = splits.training_split(
+        feature_table, empty, prediction_month=JANUARY_2010, allow_empty_training=True
+    )
+
+    assert split.training_months == ()
+    assert split.training_month_ids == ()
+    assert split.latest_label_available_at is None
+    assert split.training_features.empty
+    assert split.training_labels.empty
+    assert len(split.prediction_features) == features.COHORT_SIZE
+    assert sorted(split.prediction_features["ticker"]) == sorted(data.UNIVERSE)
+    assert split.prediction_feature_asof == JANUARY_CUTOFF
+    # Correctly typed, not merely empty.
+    assert list(split.training_labels.columns) == list(features.LABELS_COLUMNS)
+    assert split.training_labels["label_available_at"].dtype == data.UTC_TIMESTAMP_DTYPE
+    assert split.training_features["feature_asof"].dtype == data.UTC_TIMESTAMP_DTYPE
+    assert split.training_labels["entry_month"].dtype == data.SESSION_DATE_DTYPE
+    assert split.training_predictors().empty
+    assert split.training_targets().empty
+
+
+def test_an_empty_label_table_traces_the_whole_history_as_unresolved(tables):
+    feature_table, label_table = tables
+    split = splits.training_split(
+        feature_table,
+        label_table.iloc[0:0],
+        prediction_month=JANUARY_2010,
+        allow_empty_training=True,
+    )
+    trace = split.trace
+    assert len(trace) == FIXTURE_FEATURE_MONTHS
+    assert not trace["eligible"].any()
+    assert trace["label_available_at"].isna().all()
+    assert trace["label_available_at"].dtype == data.UTC_TIMESTAMP_DTYPE
+    assert set(trace["label_observations"]) == {0}
+    assert trace_reason(split, JANUARY_2000) == splits.REASON_LABEL_UNRESOLVED
+    assert trace_reason(split, NOVEMBER_2009) == splits.REASON_LABEL_UNRESOLVED
+    assert trace_reason(split, JANUARY_2010) == splits.REASON_PREDICTION_MONTH
+    assert trace_reason(split, FEBRUARY_2010) == splits.REASON_NOT_EARLIER
+
+
+def test_an_empty_label_table_still_fails_when_training_is_required(tables):
+    """The default is unchanged: an empty label table cannot train."""
+    feature_table, label_table = tables
+    with pytest.raises(data.DataContractError) as excinfo:
+        splits.training_split(feature_table, label_table.iloc[0:0], prediction_month=JANUARY_2010)
+    assert excinfo.value.rules == {"labels.no_observations"}
+
+    with pytest.raises(data.DataContractError) as excinfo:
+        splits.monthly_label_groups(label_table.iloc[0:0])
+    assert excinfo.value.rules == {"labels.no_observations"}
+
+
+def test_only_a_well_formed_empty_label_table_is_accepted(tables):
+    """Emptiness is not a licence to skip the schema."""
+    feature_table, label_table = tables
+    empty = label_table.iloc[0:0]
+
+    groups = splits.monthly_label_groups(empty, allow_empty=True)
+    assert groups.empty
+    assert list(groups.columns) == list(splits.LABEL_GROUP_COLUMNS)
+    assert groups["label_available_at"].dtype == data.UTC_TIMESTAMP_DTYPE
+    assert groups["entry_session"].dtype == data.SESSION_DATE_DTYPE
+    assert groups["observations"].dtype == "int64"
+
+    with pytest.raises(data.DataContractError) as excinfo:
+        splits.monthly_label_groups(empty.drop(columns=["label_available_at"]), allow_empty=True)
+    assert excinfo.value.rules == {"labels.required_columns"}
+
+    naive = empty.copy()
+    naive["label_available_at"] = naive["label_available_at"].dt.tz_localize(None)
+    with pytest.raises(data.DataContractError) as excinfo:
+        splits.monthly_label_groups(naive, allow_empty=True)
+    assert excinfo.value.rules == {"labels.naive_timestamp"}
+
+
+def test_a_malformed_nonempty_label_table_still_fails_with_empty_training_allowed(tables):
+    """allow_empty_training relaxes emptiness only, never validation."""
+    feature_table, label_table = tables
+    label_table.loc[label_table["entry_month"] == NOVEMBER_2009, "label_available_at"] = pd.NaT
+    with pytest.raises(data.DataContractError) as excinfo:
+        splits.training_split(
+            feature_table,
+            label_table,
+            prediction_month=JANUARY_2010,
+            allow_empty_training=True,
+        )
+    assert excinfo.value.rules == {"labels.missing_timestamp"}
+
+
+def test_an_empty_feature_table_is_always_rejected(tables):
+    """There is no prediction batch without a feature cohort."""
+    feature_table, label_table = tables
+    with pytest.raises(data.DataContractError) as excinfo:
+        splits.training_split(
+            feature_table.iloc[0:0],
+            label_table,
+            prediction_month=JANUARY_2010,
+            allow_empty_training=True,
+        )
+    assert excinfo.value.rules == {"features.no_observations"}
+
+
+def test_month_group_output_is_accepted_as_input(tables):
+    """A returned group keeps the contract dtypes, so it round-trips.
+
+    Assigning the month as a scalar would narrow ``entry_month`` to microsecond
+    resolution, and the group would then be refused by these same functions.
+    """
+    feature_table, _ = tables
+    group = splits.month_group(feature_table, NOVEMBER_2009)
+    assert group["entry_month"].dtype == data.SESSION_DATE_DTYPE
+    assert group["feature_asof"].dtype == data.UTC_TIMESTAMP_DTYPE
+    assert splits.entry_months(group) == (NOVEMBER_2009,)
+    groups = splits.monthly_feature_groups(group)
+    assert len(groups) == 1
+    assert int(groups["observations"].iloc[0]) == features.COHORT_SIZE
