@@ -82,11 +82,18 @@ _EPSILON = sys.float_info.epsilon
 # lies in the segment that produced it.
 _SEGMENT_SLACK_ULPS = 8.0
 
-# How far a root may move when re-derived from its own buy/sell pattern, in ulps of
-# the root's own magnitude divided by the segment slope. Scaled to the root rather than
-# to NAV: near the cost limit the root can be many orders below NAV, and a NAV-scaled
-# check would accept a value wrong by orders of magnitude.
+# The accuracy a solve claims, in ulps of the root's own magnitude divided by the
+# segment slope: an ulp of uncertainty in the inputs moves the root by 1 / slope ulps.
+# Scaled to the root rather than to NAV, because near the cost limit the root can be
+# many orders below NAV and a NAV-scaled figure would claim far less than it should.
 _ROOT_ACCURACY_ULPS = 64.0
+
+# How far a root may move when re-derived from its own buy/sell pattern, in ulps of the
+# root. A root the solver returns is the fixed point of its pattern, so re-deriving it
+# reproduces it bit for bit; across every case measured the movement is exactly zero.
+# The bound is therefore plain ulps and not the far looser accuracy claim above, which
+# would permit more than a dollar at a cost rate of 1 - 1e-12 and so check nothing.
+_ROOT_FIXED_POINT_ULPS = 64.0
 
 # How many ulps of the target weights' own magnitude the equation's slope must exceed
 # for the root to be determined by the inputs at all.
@@ -260,60 +267,105 @@ def _equation_residual(
     return math.fsum((post_nav, cost * traded, -pre_nav))
 
 
+def _pattern(values: Sequence[float], weights: Sequence[float], pivot: float) -> tuple[bool, ...]:
+    """Which assets are bought rather than sold at ``pivot``: the segment's identity.
+
+    The equation is linear on each set of these answers and bends where one of them
+    changes. Comparing patterns is exact -- they are booleans -- which is what makes
+    them a sound test of whether a root came from the right piece of the equation.
+    """
+    return tuple(weight * pivot >= value for value, weight in zip(values, weights))
+
+
+def _sum_excess(values: Sequence[float], cash: float, pre_nav: float) -> float:
+    """By how much the true sum of the holdings exceeds the reported ``pre_nav``.
+
+    ``pre_nav`` is the correctly rounded sum, so it can sit up to half an ulp away
+    from the exact total of cash and holdings. This recovers that difference exactly:
+    :func:`math.fsum` is exact, and a value of at most half an ulp of ``pre_nav`` is
+    representable with room to spare.
+
+    It matters because the ledger reports, and conserves against, ``pre_nav``. A
+    numerator built from the holdings alone anchors the equation on the exact total
+    instead, and the gap between the two is amplified by ``1 / (1 - c)`` into the
+    root: at a cost rate of 0.99999999 half an ulp of a 100 NAV becomes seven tenths
+    of a microdollar, with a fee wrong by eight orders of magnitude.
+    """
+    return math.fsum([cash, *values, -pre_nav])
+
+
+def _terms_for_pattern(
+    values: Sequence[float],
+    weights: Sequence[float],
+    cash: float,
+    cost: float,
+    pattern: Sequence[bool],
+    sum_excess: float,
+) -> tuple[float, float]:
+    """The numerator and slope of the linear segment ``pattern`` describes.
+
+    With ``B`` the assets being bought and ``S`` those being sold, the equation
+    rearranges without a single subtraction of nearly equal quantities::
+
+        V = [cash + (1 + c) * sum_B v_i + (1 - c) * sum_S v_i - excess]
+            / [(1 - c * sum_S w_i) + c * sum_B w_i]
+
+    Both lines accumulate only nonnegative terms, apart from the tiny ``excess`` that
+    anchors the numerator on the reported ``pre_nav`` rather than on the exact total of
+    the holdings. ``1 - c`` and ``1 - c * W_S`` are exact in binary floating point
+    whenever their operands are within a factor of two, which is where the cost limit
+    lives, so the quotient carries a relative error of a few ulps however small the
+    root is. The arrangement ``(V_minus - c * (sold - bought)) / (1 + c * (W_B - W_S))``
+    is algebraically identical but subtracts two values that converge as ``c``
+    approaches 1, losing every significant digit of the numerator there while the
+    denominator shrinks towards ``1 - c``.
+
+    The two lines are accumulated differently, and deliberately. The numerator's terms
+    are taken per asset, because they are all positive and each ``(1 +/- c) * v_i``
+    rounds relative to its own size, so the exact sum of them keeps full relative
+    accuracy. The slope's weights are collapsed into exact sums *first* and multiplied
+    by the cost once each, because the slope is ``1`` minus something close to ``1``:
+    rounding ``c * w_i`` per asset leaves errors that do not cancel, and against a slope
+    of ``1 - c`` they are relative. With the weights of one side summing to exactly 1,
+    ``c * W_S`` is exact and the slope becomes exactly ``1 - c``; per asset it came out
+    wrong in the fourth significant digit at a cost rate of ``1 - 1e-12``, which the
+    division then carried straight into the root.
+
+    Returns the two lines unreduced. The division is left to the caller, which must
+    first decide with :func:`_usable_slope` whether the slope can be divided by at all.
+    The contract's monotonicity argument gives a slope of at least ``1 - c``, but that
+    argument assumes the weights sum to exactly 1; a sum an ulp or two above it can
+    drive the slope to zero or negative near the cost limit, and dividing by it would
+    turn a broken premise into a plausible-looking number.
+    """
+    numerator = math.fsum(
+        [
+            cash,
+            -sum_excess,
+            *(
+                (1.0 + cost) * value if buying else (1.0 - cost) * value
+                for value, buying in zip(values, pattern)
+            ),
+        ]
+    )
+    buy_weight = math.fsum(weight for weight, buying in zip(weights, pattern) if buying)
+    sell_weight = math.fsum(weight for weight, buying in zip(weights, pattern) if not buying)
+    slope = (1.0 - cost * sell_weight) + cost * buy_weight
+    return numerator, slope
+
+
 def _segment_terms(
     values: Sequence[float],
     weights: Sequence[float],
     cash: float,
     cost: float,
     pivot: float,
+    sum_excess: float = 0.0,
 ) -> tuple[float, float]:
-    """Solve the linear segment whose buy/sell pattern is the one holding at ``pivot``.
-
-    With ``B`` the assets being bought at ``pivot`` and ``S`` those being sold, the
-    equation is linear and rearranges without a single subtraction of nearly equal
-    quantities::
-
-        V = [cash + (1 + c) * sum_B v_i + (1 - c) * sum_S v_i]
-            / [(1 - c * sum_S w_i) + c * sum_B w_i]
-
-    Both lines accumulate only nonnegative terms. ``1 - c`` and ``1 - c * W_S`` are
-    exact in binary floating point whenever their operands are within a factor of two,
-    which is where the cost limit lives, so the quotient carries a relative error of a
-    few ulps however small the root is. The earlier arrangement -- ``(V_minus - c *
-    (sold - bought)) / (1 + c * (W_B - W_S))`` -- is algebraically identical but
-    subtracts two values that converge as ``c`` approaches 1, losing every significant
-    digit of the numerator there while the denominator shrinks towards ``1 - c``.
-
-    Both lines are accumulated per asset with :func:`math.fsum`, which sums exactly, so
-    the only error is one rounding per product. Collapsing the weights into a sum first
-    would round twice and, where the denominator is small, that rounding is amplified.
-
-    Returns the two lines unreduced: the numerator and the slope. The division is left
-    to the caller, which must first decide with :func:`_usable_slope` whether the slope
-    can be divided by at all. The contract's monotonicity argument gives a slope of at
-    least ``1 - c``, but that argument assumes the weights sum to exactly 1; a sum an
-    ulp or two above it can drive the slope to zero or negative near the cost limit,
-    and dividing by it would turn a broken premise into a plausible-looking number.
-    """
-    numerator = math.fsum(
-        [
-            cash,
-            *(
-                (1.0 + cost) * value if weight * pivot >= value else (1.0 - cost) * value
-                for value, weight in zip(values, weights)
-            ),
-        ]
+    """The terms of the segment holding at ``pivot``; see :func:`_terms_for_pattern`."""
+    return _terms_for_pattern(
+        values, weights, cash, cost, _pattern(values, weights, pivot), sum_excess
     )
-    slope = math.fsum(
-        [
-            1.0,
-            *(
-                cost * weight if weight * pivot >= value else -cost * weight
-                for value, weight in zip(values, weights)
-            ),
-        ]
-    )
-    return numerator, slope
 
 
 def _usable_slope(slope: float, total_weight: float) -> bool:
@@ -377,19 +429,23 @@ def _solve_post_cost_nav(
     """Return the root of the post-cost NAV equation on ``[0, V_minus]``.
 
     The equation is piecewise linear in ``V``, bending only where an asset switches
-    between being bought and being sold, at ``V = v_i / w_i``. Those breakpoints are
-    enumerated in order and each segment is solved in closed form by
-    :func:`_segment_terms`; the root of the segment it actually lies in is the root of
-    the whole equation, which is the criterion used to choose it. The result is solved
-    rather than iterated to a tolerance, and deterministic: no search order, no
-    starting guess, no optimizer.
+    between being bought and being sold, at ``V = v_i / w_i``. Every buy/sell pattern
+    those breakpoints admit is solved in closed form, and one is accepted only when the
+    pattern holding *at its own root* is the pattern that produced it. That fixed point
+    is what makes a piece the right piece, and testing it compares booleans, so it
+    cannot be satisfied by arithmetic agreeing with itself.
 
-    A segment whose slope is not usable is passed over rather than divided by, so no
-    segment can contribute a root derived from a zero, negative, or unconditioned
-    denominator. Containment is tested with a few ulps of slack, because a root sitting
-    exactly on a breakpoint may be computed a bit either side of it. The returned value
-    is never clamped into a segment: a root a few ulps outside its segment *is* that
-    breakpoint, and moving it would report a number the equation did not give.
+    Comparing the re-derived *value* instead is not enough: both all-buy and all-sell
+    patterns return ``V_minus`` whatever the cost rate, so a degenerate branch can
+    reproduce its own answer while describing trades that are not the ones at that NAV.
+    The patterns at the breakpoints and at the interval's ends are candidates too, not
+    only those at segment midpoints: when the root sits on a breakpoint, the pattern
+    that holds there belongs to neither neighbouring midpoint.
+
+    A pattern whose slope is not usable is passed over rather than divided by, so no
+    root comes from a zero, negative, or unconditioned denominator. The result is
+    solved rather than iterated to a tolerance, and deterministic: candidates are
+    enumerated in ascending order of the pivot that produced them.
     """
     if cost == 0.0:
         # The fee term vanishes and the equation collapses to V = V_minus.
@@ -403,18 +459,53 @@ def _solve_post_cost_nav(
         }
     )
     points = [0.0, *breakpoints, pre_nav]
+    pivots = sorted(
+        {
+            *points,
+            *(0.5 * (lower + upper) for lower, upper in zip(points, points[1:]) if lower < upper),
+        }
+    )
     total_weight = math.fsum(weights)
+    excess = _sum_excess(values, cash, pre_nav)
+    slack = _SEGMENT_SLACK_ULPS * _EPSILON * max(abs(pre_nav), 1.0)
 
-    for lower, upper in zip(points, points[1:]):
-        if not lower < upper:
+    candidates: dict[tuple[bool, ...], float] = {}
+    for pivot in pivots:
+        pattern = _pattern(values, weights, pivot)
+        if pattern in candidates:
             continue
-        numerator, slope = _segment_terms(values, weights, cash, cost, 0.5 * (lower + upper))
+        numerator, slope = _terms_for_pattern(values, weights, cash, cost, pattern, excess)
         if not _usable_slope(slope, total_weight):
             continue
         root = numerator / slope
-        slack = _SEGMENT_SLACK_ULPS * _EPSILON * max(abs(lower), abs(upper), 1.0)
-        if lower - slack <= root <= upper + slack:
+        if not -slack <= root <= pre_nav + slack:
+            continue
+        if _pattern(values, weights, root) == pattern:
             return root
+        candidates[pattern] = root
+
+    # No pattern is its own fixed point when the root falls between two adjacent
+    # doubles across a kink: the branch below then points above it and the branch above
+    # points below, and neither can land on a value that is not representable. The two
+    # answers are an ulp apart and straddle the root, so the one that satisfies the
+    # equation better is correctly rounded. This is the only case in which a pattern
+    # that is not a fixed point is accepted, and it is recognized from the pair
+    # pointing at each other, not from a tolerance on the answer.
+    for pattern, root in candidates.items():
+        opposite = _pattern(values, weights, root)
+        other = candidates.get(opposite)
+        if other is None or _pattern(values, weights, other) != pattern:
+            continue
+        if abs(other - root) > _SEGMENT_SLACK_ULPS * _EPSILON * max(abs(root), 1.0):
+            continue
+        pair = sorted(
+            (root, other),
+            key=lambda value: (
+                abs(_equation_residual(value, values, weights, pre_nav, cost)),
+                value,
+            ),
+        )
+        return pair[0]
     return _bisect_root(values, weights, pre_nav, cost)
 
 
@@ -487,8 +578,10 @@ def solve_rebalance(
         # tolerance. Neither gate below can be replaced by the residual. Neither is
         # applied to a settled portfolio: those gates vouch for a solved quotient, and
         # a state recognized exactly has none to vouch for.
-        restated_numerator, restated_slope = _segment_terms(
-            values, weights, cash_before, cost_rate, post_nav
+        excess = _sum_excess(values, cash_before, pre_nav)
+        solved_pattern = _pattern(values, weights, post_nav)
+        restated_numerator, restated_slope = _terms_for_pattern(
+            values, weights, cash_before, cost_rate, solved_pattern, excess
         )
 
         # Gate one: conditioning. The slope is what amplifies input uncertainty into the
@@ -506,7 +599,8 @@ def solve_rebalance(
             min(post_nav + reach, pre_nav),
         )
         conditioning = min(
-            _segment_terms(values, weights, cash_before, cost_rate, pivot)[1] for pivot in adjacent
+            _segment_terms(values, weights, cash_before, cost_rate, pivot, excess)[1]
+            for pivot in adjacent
         )
         if not _usable_slope(conditioning, total_weight):
             _raise(
@@ -527,16 +621,25 @@ def solve_rebalance(
         # a root taken from the wrong segment does not come back. The slope sets how far
         # a correct root may legitimately move. Gate one has already established that
         # this slope can be divided by.
-        disagreement = abs(restated_numerator / restated_slope - post_nav)
-        accuracy_limit = _ROOT_ACCURACY_ULPS * _EPSILON * max(abs(post_nav), 1.0) / conditioning
+        #
+        # The allowance is plain ulps of the root, not the accuracy the conditioning
+        # permits. That looser figure exceeds a dollar at a cost rate of 1 - 1e-12 and
+        # so checks nothing; a root the solver returns is either the fixed point of its
+        # pattern, which re-derives bit for bit, or one of a straddling pair an ulp
+        # apart. Anything further away came from a branch that does not hold at it.
+        restated_root = restated_numerator / restated_slope
+        restated_pattern = _pattern(values, weights, restated_root)
+        disagreement = abs(restated_root - post_nav)
+        accuracy_limit = _ROOT_FIXED_POINT_ULPS * _EPSILON * max(abs(post_nav), 1.0)
         if disagreement > accuracy_limit:
             _raise(
                 "portfolio",
                 "root_not_representable",
                 (
                     f"the post-cost NAV {post_nav!r} does not re-derive from its own "
-                    f"buy/sell pattern: it moves by {disagreement!r}, above the "
-                    f"{accuracy_limit!r} a slope of {conditioning!r} permits. At cost rate "
+                    f"buy/sell pattern {solved_pattern}: it moves by {disagreement!r} to a "
+                    f"NAV whose pattern is {restated_pattern}, above the {accuracy_limit!r} "
+                    f"a root of this size permits. At cost rate "
                     f"{cost_rate!r} on a pre-trade NAV of {pre_nav!r} the root is not "
                     "representable to the accuracy this contract requires, so no value is "
                     "returned rather than a misleading one"

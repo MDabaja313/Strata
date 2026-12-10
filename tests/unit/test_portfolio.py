@@ -1184,33 +1184,59 @@ def test_the_run_window_starts_at_the_first_boundary(portfolio_calendar, first_s
 # ===========================================================================
 
 
-def decimal_root(values, weights, cash, cost):
-    """An independent 60-digit reference root, by exact piecewise solution.
+def decimal_reference(values, weights, cash, cost):
+    """An independent 60-digit solution: root, trades, traded notional and fee.
 
-    Shares no arithmetic with the engine: ``Decimal(float)`` converts each input
-    exactly, the segments are enumerated in Decimal, and containment is decided without
-    slack because at 60 digits there is nothing to round.
+    Shares no arithmetic and no logic with the engine. ``Decimal(value)`` converts each
+    binary input exactly; the equation is rearranged straight from the contract::
+
+        V * [1 + c * (W_B - W_S)] + c * [sum_S v - sum_B v] - V_minus = 0
+
+    Every buy/sell pattern the breakpoints and the interval's ends admit is solved, and
+    one is accepted only when the pattern holding at its own root is the pattern that
+    produced it. At 60 digits there is nothing to round, so that fixed point is decided
+    without slack, and without the engine's segment selection, conditioning or accuracy
+    rules.
+
+    ``V_minus`` is the pre-trade NAV a float64 ledger holds: the correctly rounded sum,
+    which is the only representable one and the figure every conservation check in the
+    contract is written against. Solving from the exact real sum instead would solve an
+    equation whose ``V_minus`` cannot be represented, and would charge the solver for
+    the rounding of an addition.
     """
     v = [Decimal(value) for value in values]
     w = [Decimal(weight) for weight in weights]
-    purse = Decimal(cash)
     c = Decimal(cost)
-    pre = purse + sum(v, Decimal(0))
-    points = sorted(
-        {value / weight for value, weight in zip(v, w) if weight > 0 and 0 < value / weight < pre}
-    )
-    for lower, upper in zip([Decimal(0), *points], [*points, pre]):
-        middle = (lower + upper) / 2
-        bought = sum((a for a, b in zip(v, w) if b * middle >= a), Decimal(0))
-        sold = sum((a for a, b in zip(v, w) if b * middle < a), Decimal(0))
-        buy_weight = sum((b for a, b in zip(v, w) if b * middle >= a), Decimal(0))
-        sell_weight = sum((b for a, b in zip(v, w) if b * middle < a), Decimal(0))
-        root = (purse + (1 + c) * bought + (1 - c) * sold) / (
-            (1 - c * sell_weight) + c * buy_weight
+    pre = Decimal(math.fsum([cash, *values]))
+
+    def pattern_at(pivot):
+        return tuple(weight * pivot >= value for value, weight in zip(v, w))
+
+    edges = sorted({Decimal(0), pre, *(a / b for a, b in zip(v, w) if b > 0)})
+    pivots = sorted({*edges, *((x + y) / 2 for x, y in zip(edges, edges[1:]))})
+
+    for pivot in pivots:
+        pattern = pattern_at(pivot)
+        numerator = pre + sum(
+            ((c * value) if buying else (-c * value)) for value, buying in zip(v, pattern)
         )
-        if lower <= root <= upper:
-            return root
-    raise AssertionError("the reference found no bracketing segment")
+        slope = 1 + sum(
+            (c * weight if buying else -c * weight) for weight, buying in zip(w, pattern)
+        )
+        if slope == 0:
+            continue
+        root = numerator / slope
+        if pattern_at(root) != pattern or not Decimal(0) <= root <= pre:
+            continue
+        trades = [weight * root - value for value, weight in zip(v, w)]
+        notional = sum((abs(trade) for trade in trades), Decimal(0))
+        return root, trades, notional, c * notional
+    raise AssertionError("the reference found no self-consistent pattern")
+
+
+def decimal_root(values, weights, cash, cost):
+    """The reference root alone, for comparisons that need only the NAV."""
+    return decimal_reference(values, weights, cash, cost)[0]
 
 
 def exactly_at_target(values, weights, cash):
@@ -2004,3 +2030,330 @@ def test_the_highest_representable_fees_either_solve_or_refuse_cleanly(cost_rate
         cost_rate,
     )
     assert float(abs(Decimal(solution.post_nav) - reference)) <= solution.root_accuracy_bound
+
+
+# --- the one-ulp root accuracy finding ------------------------------------
+
+# Exactly representable weights summing to exactly one, and the exact target holdings
+# of a 100 NAV. Moving either holding one ulp in either direction is a genuine, if
+# tiny, rebalance: not a no-trade state, and not to be suppressed as one.
+ULP_WEIGHTS = {"A": 0.5, "B": 0.5}
+ULP_TARGET = {"A": 50.0, "B": 50.0}
+
+# Measured ceilings, in ulps of the reference NAV, over every case in this section plus
+# the drifted and replacement shapes. At the registered cost scenarios the quotient is
+# well conditioned and lands within an ulp. As the cost rate approaches one the slope
+# falls towards 1 - c and the representation of c itself, known only to half an ulp of
+# 1, is amplified by 1 / slope: at c = 0.99 that permits about eps / 0.01, which is a
+# hundred ulps, and 48 were seen. This is the conditioning of the problem rather than
+# of the implementation, so the budget widens with it instead of being one figure.
+REGISTERED_ULP_BUDGET = 2.0
+EXTREME_ULP_BUDGET = 64.0
+
+# Cost rates the matrix requires: the registered scenarios, the rate from the finding,
+# and rates up to the largest representable double below one.
+ULP_RATES = (
+    0.0,
+    0.0005,
+    0.0010,
+    0.0025,
+    0.99999999,
+    1 - 1e-12,
+    1 - 2**-52,
+    math.nextafter(1.0, 0.0),
+)
+
+
+def one_ulp_cases():
+    """The four perturbations the finding names, each with a readable label."""
+    for ticker in ("A", "B"):
+        for direction, label in ((math.inf, "up"), (-math.inf, "down")):
+            values = dict(ULP_TARGET)
+            values[ticker] = math.nextafter(ULP_TARGET[ticker], direction)
+            yield f"{ticker}-{label}", values
+
+
+def nav_error_ulps(got, reference_value):
+    """How many ulps of the reference the answer sits from it."""
+    scale = math.ulp(float(reference_value)) if float(reference_value) else math.ulp(1.0)
+    return float(abs(Decimal(got) - reference_value)) / scale
+
+
+def weight_sum_is_exact(weights):
+    """Whether these weight doubles sum to exactly one as real numbers.
+
+    Dyadic weights such as 0.5 or 0.375 do; 1/3 and 0.49 do not, and their exact sum
+    sits an ulp or so from one. That difference is invisible at ordinary cost rates and
+    decisive near the limit, because the slope is ``1 - c * W_S`` and ``1 / slope``
+    carries any uncertainty in ``W_S`` straight into the root.
+    """
+    return sum((Decimal(weight) for weight in weights), Decimal(0)) == 1
+
+
+def nav_budget_ulps(solution, weights, cost_rate):
+    """The accuracy to require of a NAV, in ulps of the reference, and why.
+
+    At the registered cost scenarios the slope is near one and the quotient is well
+    conditioned, so the root must land within a couple of ulps. Approaching the cost
+    limit the slope falls towards ``1 - c``, and two separate ulp-sized uncertainties
+    are amplified by ``1 / slope``: the representation of ``c`` itself, and -- only
+    when the weights do not sum to exactly one -- the representation of their sum. The
+    first is bounded by a fixed ulp budget because the engine computes ``1 - c``
+    exactly; the second is irreducible in float64 and is allowed for explicitly rather
+    than hidden in a wider flat figure.
+    """
+    if cost_rate in portfolio.COST_SCENARIOS:
+        return REGISTERED_ULP_BUDGET
+    if weight_sum_is_exact(weights):
+        return EXTREME_ULP_BUDGET
+    return EXTREME_ULP_BUDGET / solution.slope
+
+
+def assert_matches_reference(solution, values, weights, cash, cost_rate, budget):
+    """Assert NAV, every trade, the notional and the fee against the Decimal oracle.
+
+    The NAV is checked in ulps of the reference, which is the only scale-free measure
+    of a computed real number. The trades, the notional and the fee are checked
+    absolutely at the scale their own arithmetic permits: each is a difference of
+    values around the NAV, so no implementation can place them closer than a few ulps
+    of that NAV, and the fee carries the cost rate as well.
+    """
+    ordered = [values[ticker] for ticker in sorted(values)]
+    ordered_weights = [weights.get(ticker, 0.0) for ticker in sorted(values)]
+    root, trades, notional, fee = decimal_reference(ordered, ordered_weights, cash, cost_rate)
+
+    assert nav_error_ulps(solution.post_nav, root) <= budget, (
+        f"NAV {solution.post_nav!r} is {nav_error_ulps(solution.post_nav, root):.2f} ulps "
+        f"from the reference {float(root):.17g}, above the {budget} ulp budget"
+    )
+    # The trades, the notional and the fee are differences of values around the NAV, so
+    # they inherit exactly the NAV's uncertainty: the same budget, expressed in dollars
+    # at the larger of the NAV and the notional, since a two-sided turnover is the
+    # bigger number and carries its own ulp.
+    money = budget * math.ulp(max(abs(solution.pre_nav), abs(solution.traded_notional), 1.0))
+    for ticker, expected in zip(sorted(values), trades):
+        assert abs(Decimal(solution.trades[ticker]) - expected) <= Decimal(money), ticker
+    assert abs(Decimal(solution.traded_notional) - notional) <= Decimal(money)
+    assert abs(Decimal(solution.fee) - fee) <= Decimal(money) * Decimal(max(cost_rate, 1e-300))
+    # And the contract's own identity, at this event's scale.
+    assert abs(solution.post_nav + solution.fee - solution.pre_nav) <= portfolio.tolerance(
+        solution.pre_nav
+    )
+
+
+@pytest.mark.parametrize("label,values", list(one_ulp_cases()), ids=lambda x: x)
+@pytest.mark.parametrize("cost_rate", ULP_RATES)
+def test_a_holding_one_ulp_from_target_is_solved_or_refused(label, values, cost_rate):
+    """The finding's four cases, against the independent reference at every rate.
+
+    Before the correction the two upward cases returned 100.0 at c = 0.99999999, where
+    the reference says 99.999999289457278: an error of seven tenths of a microdollar,
+    with a fee of 7.1e-15 against a true 7.1e-07, eight orders out. Every existing
+    check passed it, because the equation's slope had fallen to 1 - c and the residual
+    is the slope times the error.
+    """
+    if isinstance(values, str):  # pytest passes the id through for the label parameter
+        pytest.skip("label parameter")
+    assert not exactly_at_target(list(values.values()), list(ULP_WEIGHTS.values()), 0.0)
+
+    try:
+        solution = portfolio.solve_rebalance(values, ULP_WEIGHTS, cost_rate=cost_rate)
+    except data.DataContractError as error:
+        assert error.rules == {"portfolio.root_not_representable"}
+        assert cost_rate > 0.99, "a registered cost scenario must not be refused"
+        return
+
+    budget = nav_budget_ulps(solution, list(ULP_WEIGHTS.values()), cost_rate)
+    assert_matches_reference(solution, values, ULP_WEIGHTS, 0.0, cost_rate, budget)
+    assert solution.traded_notional > 0.0, "a one ulp trade is still a trade"
+    assert solution.fee == pytest.approx(cost_rate * solution.traded_notional, rel=EXACT)
+
+
+def test_the_reproduced_case_returns_the_reference_nav_and_fee():
+    """The exact figures from the finding, stated as literals.
+
+    ``A`` one ulp above its target of 50 in a 100 NAV, at c = 0.99999999. The engine
+    must now return the reference NAV to within an ulp and the reference fee, rather
+    than V_minus and a fee eight orders too small.
+    """
+    values = {"A": math.nextafter(50.0, math.inf), "B": 50.0}
+    cost_rate = 0.99999999
+    solution = portfolio.solve_rebalance(values, ULP_WEIGHTS, cost_rate=cost_rate)
+    root, trades, notional, fee = decimal_reference(
+        [values["A"], values["B"]], [0.5, 0.5], 0.0, cost_rate
+    )
+
+    assert float(root) == pytest.approx(99.999999289457278, abs=1e-9)
+    assert solution.post_nav == pytest.approx(99.999999289457278, abs=1e-9)
+    assert nav_error_ulps(solution.post_nav, root) <= 1.0
+    assert solution.fee == pytest.approx(7.105e-07, rel=1e-3)
+    assert float(fee) == pytest.approx(7.105e-07, rel=1e-3)
+    # The value the engine used to return, and the fee that went with it.
+    assert solution.post_nav != 100.0
+    assert solution.fee > 1e-10
+
+
+def test_the_rounded_pre_trade_nav_is_what_the_equation_is_anchored_on():
+    """Why the old answer was wrong, asserted directly.
+
+    ``pre_nav`` is the correctly rounded sum of the holdings and can sit half an ulp
+    from their exact total. A numerator built from the holdings alone anchors the
+    equation on that exact total instead, and the gap is amplified by ``1 / (1 - c)``
+    into the root: at c = 0.99999999 it is a hundred million times.
+    """
+    values = [math.nextafter(50.0, math.inf), 50.0]
+    pre_nav = math.fsum(values)
+    excess = portfolio._sum_excess(values, 0.0, pre_nav)
+
+    assert pre_nav == 100.0
+    assert excess == math.ulp(50.0)  # the exact total exceeds pre_nav by half an ulp
+    assert excess > 0.0
+    amplification = excess / (1 - 0.99999999)
+    assert amplification == pytest.approx(7.105e-07, rel=1e-3)
+    # Which is exactly the size of the error the finding reported.
+    assert abs(100.0 - 99.999999289457278) == pytest.approx(amplification, rel=1e-3)
+
+
+def test_the_exact_no_trade_control_is_unchanged():
+    """The control case: the exact target allocation still trades nothing."""
+    for cost_rate in ULP_RATES:
+        solution = portfolio.solve_rebalance(ULP_TARGET, ULP_WEIGHTS, cost_rate=cost_rate)
+        assert_settled(solution)
+        assert solution.post_nav == 100.0
+
+
+@pytest.mark.parametrize("nav", [1.0, 3.0, 100.0, 1024.0, 1e5, 1e9])
+@pytest.mark.parametrize("cost_rate", [0.0010, 0.0025, 0.99999999])
+def test_one_ulp_accuracy_holds_at_every_nav_scale(nav, cost_rate):
+    """Several positive NAV scales, with dyadic weights that stay exact."""
+    weights = {"A": 0.375, "B": 0.625}
+    base = {"A": 0.375 * nav, "B": 0.625 * nav}
+    if math.fsum(base.values()) != nav:
+        pytest.skip("this scale does not land on an exact target allocation")
+    for ticker in ("A", "B"):
+        for direction in (math.inf, -math.inf):
+            values = dict(base)
+            values[ticker] = math.nextafter(base[ticker], direction)
+            try:
+                solution = portfolio.solve_rebalance(values, weights, cost_rate=cost_rate)
+            except data.DataContractError as error:
+                assert error.rules == {"portfolio.root_not_representable"}
+                continue
+            budget = (
+                REGISTERED_ULP_BUDGET
+                if cost_rate in portfolio.COST_SCENARIOS
+                else EXTREME_ULP_BUDGET
+            )
+            assert_matches_reference(solution, values, weights, 0.0, cost_rate, budget)
+
+
+@pytest.mark.parametrize(
+    ("label", "values", "weights"),
+    [
+        (
+            "breakpoint adjacent",
+            {"A": math.nextafter(50.0, math.inf), "B": 49.0, "C": 1.0},
+            {"A": 0.5, "B": 0.49, "C": 0.01},
+        ),
+        (
+            "genuinely drifted",
+            {"A": 40_000.0, "B": 35_000.0, "C": 25_000.0},
+            dict(zip("ABC", [1 / 3] * 3)),
+        ),
+        (
+            "partial overlap",
+            {"A": 40.0, "B": 30.0, "C": 30.0, "D": 0.0},
+            {"B": 0.5, "C": 0.2, "D": 0.3},
+        ),
+        ("full replacement", {"A": 100.0, "B": 0.0}, {"B": 1.0}),
+        (
+            "nonuniform",
+            {"A": 1.0, "B": 2.0, "C": 3.0, "D": 4.0},
+            dict(zip("ABCD", [0.1, 0.2, 0.3, 0.4])),
+        ),
+        ("tiny buyer", {"A": 50.0, "B": 49.0, "C": 0.0}, {"A": 0.5, "B": 0.4375, "C": 0.0625}),
+    ],
+)
+@pytest.mark.parametrize("cost_rate", [0.0, 0.0010, 0.0025, 0.99, 0.99999999, 1 - 1e-12])
+def test_drifted_and_breakpoint_shapes_match_the_reference(label, values, weights, cost_rate):
+    """The same independent comparison on shapes that are nowhere near their targets."""
+    if exactly_at_target(
+        [values[key] for key in sorted(values)],
+        [weights.get(key, 0.0) for key in sorted(values)],
+        0.0,
+    ):
+        # A weight such as 0.49 can land exactly on target in binary even where it does
+        # not in the reals. The no-trade clause governs those, as its own tests assert.
+        assert_settled(portfolio.solve_rebalance(values, weights, cost_rate=cost_rate))
+        return
+    try:
+        solution = portfolio.solve_rebalance(values, weights, cost_rate=cost_rate)
+    except data.DataContractError as error:
+        assert error.rules == {"portfolio.root_not_representable"}
+        assert cost_rate > 0.99
+        return
+    budget = nav_budget_ulps(solution, [weights.get(key, 0.0) for key in sorted(values)], cost_rate)
+    assert_matches_reference(solution, values, weights, 0.0, cost_rate, budget)
+
+
+def test_a_root_from_a_branch_that_does_not_hold_at_it_is_refused():
+    """The self-consistency hole the review asked about, closed.
+
+    Comparing only the re-derived *value* lets a degenerate branch confirm itself:
+    with the weights summing to one, both the all-buy and the all-sell patterns return
+    ``V_minus`` whatever the cost rate, so such a branch reproduces its own answer even
+    when the trades at that NAV are not the ones it assumed. The solver therefore
+    requires the pattern holding at a root to be the pattern that produced it, which is
+    a comparison of booleans and cannot be satisfied by arithmetic agreeing with
+    itself.
+    """
+    values = [50.0, 50.0]
+    weights = [0.5, 0.5]
+    excess = 0.0
+    for cost_rate in (0.001, 0.5, 0.99):
+        for degenerate in ((True, True), (False, False)):
+            numerator, slope = portfolio._terms_for_pattern(
+                values, weights, 0.0, cost_rate, degenerate, excess
+            )
+            # Both degenerate branches return V_minus, so each re-derives its own answer.
+            assert numerator / slope == pytest.approx(100.0, rel=1e-15)
+            assert portfolio._pattern(values, weights, numerator / slope) == (True, True)
+    # Which is why the pattern, not the value, is what the solver requires to agree.
+    drifted = {"A": 40_000.0, "B": 35_000.0, "C": 25_000.0}
+    thirds = dict(zip("ABC", [1 / 3] * 3))
+    with pytest.raises(data.DataContractError) as excinfo:
+        portfolio.solve_rebalance(drifted, thirds, cost_rate=1 - 2**-52)
+    assert excinfo.value.rules == {"portfolio.root_not_representable"}
+
+
+def test_the_fixed_point_allowance_is_plain_ulps_not_the_conditioning_claim():
+    """The gate's allowance must be tight enough to mean something.
+
+    Scaled by ``1 / slope`` it exceeded a dollar at a cost rate of ``1 - 1e-12``, which
+    checks nothing. A root the solver returns re-derives bit for bit, so the allowance
+    is plain ulps of the root.
+    """
+    assert portfolio._ROOT_FIXED_POINT_ULPS == 64.0
+    tight = portfolio._ROOT_FIXED_POINT_ULPS * sys.float_info.epsilon * 100.0
+    loose = tight / 1e-12
+    assert tight < 1e-11
+    assert loose > 1.0
+    # Measured: a returned root re-derives exactly, far inside the tight allowance.
+    solution = portfolio.solve_rebalance(
+        {"A": math.nextafter(50.0, math.inf), "B": 50.0}, ULP_WEIGHTS, cost_rate=0.99999999
+    )
+    pattern = portfolio._pattern(
+        [solution.pre_values["A"], solution.pre_values["B"]], [0.5, 0.5], solution.post_nav
+    )
+    excess = portfolio._sum_excess(
+        [solution.pre_values["A"], solution.pre_values["B"]], 0.0, solution.pre_nav
+    )
+    numerator, slope = portfolio._terms_for_pattern(
+        [solution.pre_values["A"], solution.pre_values["B"]],
+        [0.5, 0.5],
+        0.0,
+        0.99999999,
+        pattern,
+        excess,
+    )
+    assert numerator / slope == solution.post_nav
