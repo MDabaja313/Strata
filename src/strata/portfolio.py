@@ -1891,6 +1891,45 @@ def _check_finite_scores(frame: pd.DataFrame, table: str, column: str) -> None:
         )
 
 
+def _selection_flags(frame: pd.DataFrame, table: str) -> np.ndarray:
+    """Return ``selected`` as genuine booleans, refusing any value that is not one.
+
+    A selection flag decides whether real money is allocated to a name, so the column
+    is read exactly once -- here -- and the validated array it returns is what both the
+    count and the weights then use. Reading the column twice is how an invalid flag
+    escaped before: pandas skips a missing value when summing, so a tampered cohort
+    still counted three selections and passed the reserved-size check, while
+    ``bool(float("nan"))`` is ``True``, so a fourth name was funded and the month's
+    weights summed to 4/3.
+
+    Only a genuine boolean scalar is accepted: a Python ``bool``, a NumPy ``np.bool_``,
+    or a non-null value of pandas' nullable boolean dtype. A missing value, a number,
+    or a string is refused rather than coerced -- ``1``, ``"False"`` and ``nan`` all
+    have a truth value, and a truth value is not a decision.
+    """
+    values = list(frame["selected"])
+    invalid = [
+        index for index, value in enumerate(values) if not isinstance(value, bool | np.bool_)
+    ]
+    if invalid:
+        offenders = frame.iloc[invalid]
+        _raise(
+            table,
+            "invalid_selection_flag",
+            (
+                "every 'selected' value must be a genuine boolean; a missing value, a "
+                "number, or a string is refused rather than coerced, because having a "
+                "truth value is not the same as stating a decision"
+            ),
+            tuple(
+                f"{row.strategy_id}|{_month_id(row.entry_month)}|{row.ticker}"
+                f"|{type(row.selected).__name__}={row.selected!r}"
+                for row in offenders.head(8).itertuples(index=False)
+            ),
+        )
+    return np.asarray([bool(value) for value in values], dtype=bool)
+
+
 def _check_reserved_selection(strategy_id: str, selected: int) -> None:
     """Refuse an off-contract portfolio size published under a reserved identifier."""
     approved = APPROVED_SELECTION_SIZE.get(strategy_id)
@@ -2075,7 +2114,9 @@ def targets_from_ranking(ranking: pd.DataFrame) -> pd.DataFrame:
     This is the only route from a ranking to publishable weights, so it is also where a
     reserved strategy identifier's approved selection size is enforced a second time:
     a hand-edited ``selected`` column cannot publish a differently sized portfolio
-    under an approved name either.
+    under an approved name either. Each flag must be a genuine boolean, validated once
+    by :func:`_selection_flags`, and the count and the allocation both read that one
+    validated array -- so they cannot interpret the same input differently.
     """
     _require_columns(ranking, "targets", (*RANKING_KEY, "selected"))
     frame = ranking[[*RANKING_KEY, "selected"]].copy()
@@ -2084,6 +2125,8 @@ def targets_from_ranking(ranking: pd.DataFrame) -> pd.DataFrame:
     frame["strategy_id"] = frame["strategy_id"].astype(object)
     _check_cohorts(frame, "targets")
 
+    flags = _selection_flags(frame, "targets")
+    frame["selected"] = flags
     counts = frame.groupby(["strategy_id", "entry_month"], sort=True)["selected"].sum()
     sizes = sorted({int(count) for count in counts})
     if len(sizes) != 1 or sizes[0] < 1:
@@ -2097,8 +2140,7 @@ def targets_from_ranking(ranking: pd.DataFrame) -> pd.DataFrame:
         )
     for name in sorted({str(value) for value in frame["strategy_id"]}):
         _check_reserved_selection(name, sizes[0])
-    weight = 1.0 / sizes[0]
-    frame["weight"] = [weight if bool(flag) else 0.0 for flag in frame["selected"]]
+    frame["weight"] = np.where(flags, 1.0 / sizes[0], 0.0)
     return _typed_targets(frame.to_dict("records"))
 
 

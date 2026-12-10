@@ -20,6 +20,7 @@ from __future__ import annotations
 import math
 from decimal import Decimal, getcontext
 
+import numpy as np
 import pandas as pd
 import pytest
 from conftest import (
@@ -1641,3 +1642,180 @@ def test_no_entry_months_requests_every_cohort_and_validates_each(
     nan.loc[march, "mom_12_skip1"] = float("nan")
     with pytest.raises(DataContractError, match="nonfinite_mom_12_skip1"):
         portfolio.momentum_targets(nan, calendar=portfolio_calendar)
+
+
+# =========================================================================
+# 8. Codex review corrections (STR-008 round two): selection flags
+# =========================================================================
+
+
+@pytest.fixture
+def momentum_ranking(portfolio_calendar) -> pd.DataFrame:
+    """A valid single-month momentum ranking, strictly ordered XLB first."""
+    table = momentum_feature_table(
+        portfolio_calendar, {"2010-01": descending_scores(list(UNIVERSE))}
+    )
+    scores = portfolio.momentum_scores(table, calendar=portfolio_calendar)
+    return portfolio.rank_cross_section(scores, strategy_id=portfolio.STRATEGY_MOMENTUM)
+
+
+def with_fourth_flag(ranking: pd.DataFrame, value: object) -> pd.DataFrame:
+    """Replace the fourth-ranked selection flag, in an object column."""
+    tampered = ranking.copy()
+    tampered["selected"] = tampered["selected"].astype(object)
+    tampered.loc[tampered["rank"] == 4, "selected"] = value
+    return tampered
+
+
+def test_a_missing_fourth_selection_flag_cannot_fund_a_fourth_holding(momentum_ranking):
+    """The exact reproduction: a NaN flag funded XLI and summed the month to 4/3.
+
+    Counting and allocating read the column twice, and the two readings disagreed:
+    ``sum`` skipped the missing value, so the reserved-size check still saw three,
+    while ``bool(float("nan"))`` is ``True``, so the fourth name was funded.
+    """
+    tampered = with_fourth_flag(momentum_ranking, float("nan"))
+    # The premise, stated independently of the engine.
+    assert tampered.loc[tampered["rank"] == 4, "selected"].isna().all()
+    assert int(tampered.groupby(["strategy_id", "entry_month"])["selected"].sum().iloc[0]) == 3
+    assert bool(float("nan")) is True
+
+    outcome = None
+    with pytest.raises(DataContractError, match="invalid_selection_flag") as caught:
+        outcome = portfolio.targets_from_ranking(tampered)
+    assert outcome is None
+
+    message = str(caught.value)
+    assert "XLI" in message  # the offending row is named
+    assert "2010-01" in message
+    assert portfolio.STRATEGY_MOMENTUM in message
+    assert "float=nan" in message
+
+
+@pytest.mark.parametrize(
+    ("label", "value"),
+    [
+        ("python_nan", float("nan")),
+        ("numpy_nan", np.nan),
+        ("pandas_na", pd.NA),
+        ("none", None),
+        ("numeric_zero", 0),
+        ("numeric_one", 1),
+        ("numpy_float", np.float64(1.0)),
+        ("string_false", "False"),
+        ("string_true", "True"),
+        ("empty_string", ""),
+    ],
+)
+def test_a_non_boolean_selection_flag_is_refused_not_coerced(label, value, momentum_ranking):
+    """Having a truth value is not the same as stating a decision."""
+    with pytest.raises(DataContractError, match="invalid_selection_flag"):
+        portfolio.targets_from_ranking(with_fourth_flag(momentum_ranking, value))
+
+
+def test_a_null_in_a_nullable_boolean_column_is_refused(momentum_ranking):
+    """The same rule applies to pandas' own boolean dtype, not only object columns."""
+    nullable = momentum_ranking.copy()
+    nullable["selected"] = pd.array(
+        [True, True, True, None, False, False, False, False, False], dtype="boolean"
+    )
+    assert nullable["selected"].dtype == pd.BooleanDtype()
+    with pytest.raises(DataContractError, match="invalid_selection_flag"):
+        portfolio.targets_from_ranking(nullable)
+
+
+@pytest.mark.parametrize("dtype", ["int64", "float64", "str"])
+def test_a_whole_column_of_non_booleans_is_refused(dtype, momentum_ranking):
+    """A column of 0/1 or of "True"/"False" is not a selection."""
+    recast = momentum_ranking.copy()
+    recast["selected"] = recast["selected"].astype(dtype)
+    with pytest.raises(DataContractError, match="invalid_selection_flag"):
+        portfolio.targets_from_ranking(recast)
+
+
+def test_a_genuine_fourth_selection_is_refused_under_the_reserved_identifier(
+    momentum_ranking,
+):
+    """Four real holdings is the reserved-size finding, caught by its own rule."""
+    fourth = momentum_ranking.copy()
+    fourth.loc[fourth["rank"] == 4, "selected"] = True
+    with pytest.raises(DataContractError, match="reserved_strategy_selection_size"):
+        portfolio.targets_from_ranking(fourth)
+
+
+def test_a_ranking_that_selects_nothing_is_refused(momentum_ranking):
+    """An empty portfolio cannot be published; it is not a target table."""
+    nothing = momentum_ranking.copy()
+    nothing["selected"] = False
+    with pytest.raises(DataContractError, match="selection_size"):
+        portfolio.targets_from_ranking(nothing)
+
+
+@pytest.mark.parametrize("flavour", ["numpy_bool_column", "python_bools", "pandas_boolean"])
+def test_every_genuine_boolean_representation_is_accepted(flavour, momentum_ranking):
+    """Three holdings at one third each, six at zero, and the month sums to one."""
+    frame = momentum_ranking.copy()
+    if flavour == "python_bools":
+        frame["selected"] = [bool(value) for value in frame["selected"]]
+        frame["selected"] = frame["selected"].astype(object)
+        assert all(isinstance(value, bool) for value in frame["selected"])
+    elif flavour == "pandas_boolean":
+        frame["selected"] = pd.array([bool(value) for value in frame["selected"]], dtype="boolean")
+    else:
+        assert frame["selected"].dtype == np.dtype(bool)
+        assert all(isinstance(value, bool | np.bool_) for value in frame["selected"])
+
+    targets = portfolio.targets_from_ranking(frame)
+    held = targets.loc[targets["weight"] > 0.0]
+    assert sorted(held["ticker"]) == ["XLB", "XLE", "XLF"]
+    assert held["weight"].to_list() == [1 / 3] * 3
+    assert len(held) == 3
+    zeros = targets.loc[targets["weight"] == 0.0]
+    assert sorted(zeros["ticker"]) == ["XLI", "XLK", "XLP", "XLU", "XLV", "XLY"]
+    assert len(zeros) == 6
+    assert math.fsum(targets["weight"]) == pytest.approx(1.0, abs=portfolio.WEIGHT_SUM_TOLERANCE)
+
+
+def test_np_bool_objects_in_an_object_column_are_accepted(momentum_ranking):
+    """A NumPy boolean is a boolean, whatever the column's dtype says.
+
+    Built as an object array of ``np.bool_`` scalars, because pandas unboxes its own
+    boolean columns to Python ``bool`` on iteration and would not exercise the
+    ``np.bool_`` branch otherwise.
+    """
+    frame = momentum_ranking.copy()
+    boxed = np.empty(len(frame), dtype=object)
+    for position, value in enumerate(frame["selected"]):
+        boxed[position] = np.bool_(value)
+    frame["selected"] = boxed
+    assert frame["selected"].dtype == np.dtype(object)
+    assert all(isinstance(value, np.bool_) for value in frame["selected"])
+    assert not any(type(value) is bool for value in frame["selected"])
+    targets = portfolio.targets_from_ranking(frame)
+    pd.testing.assert_frame_equal(targets, portfolio.targets_from_ranking(momentum_ranking))
+
+
+@pytest.mark.parametrize("top_k", [1, 2, 5, 9])
+def test_a_separately_identified_strategy_keeps_its_configurable_size(top_k, portfolio_calendar):
+    """Validated flags do not restrict the generic helper's approved configurability."""
+    table = momentum_feature_table(
+        portfolio_calendar, {"2010-01": descending_scores(list(UNIVERSE))}
+    )
+    scores = portfolio.momentum_scores(table, calendar=portfolio_calendar)
+    ranking = portfolio.rank_cross_section(scores, strategy_id="probe", top_k=top_k)
+    targets = portfolio.targets_from_ranking(ranking)
+    held = targets.loc[targets["weight"] > 0.0]
+    assert len(held) == top_k
+    assert sorted(held["ticker"]) == sorted(UNIVERSE)[:top_k]
+    assert held["weight"].unique().tolist() == [pytest.approx(1.0 / top_k)]
+    assert math.fsum(targets["weight"]) == pytest.approx(1.0, abs=portfolio.WEIGHT_SUM_TOLERANCE)
+
+
+def test_validated_flags_leave_tie_breaking_unchanged(portfolio_calendar):
+    """Nine tied scores still resolve to XLB, XLE and XLF, at one third each."""
+    tied = momentum_feature_table(portfolio_calendar, {"2010-01": dict.fromkeys(UNIVERSE, 0.05)})
+    targets = portfolio.momentum_targets(tied, calendar=portfolio_calendar)
+    held = targets.loc[targets["weight"] > 0.0]
+    assert held["ticker"].to_list() == ["XLB", "XLE", "XLF"]
+    assert held["weight"].to_list() == [1 / 3] * 3
+    assert math.fsum(targets["weight"]) == pytest.approx(1.0, abs=portfolio.WEIGHT_SUM_TOLERANCE)
