@@ -1,0 +1,1147 @@
+"""STR-007 exact self-financing accounting tests.
+
+Every expectation is derived independently from ``docs/portfolio_accounting.md`` --
+from the specification's own closed forms, or by hand from stated price levels -- and
+never by calling the engine twice. Where the contract prints a six-decimal figure, the
+assertion is against the unrounded analytic value and the printed figure is quoted
+beside it.
+
+The recurring constants are the contract's: 100,000 of initial cash and a 10 bps fee,
+for which an initial entry invests ``100000 / 1.001`` and pays ``0.1 / 1.001`` hundred
+in fees. All prices here are synthetic. No real market data and no holdout outcome is
+read, and no strategy is evaluated: the engine is driven only by the boundaries,
+targets, prices and cost rate each test supplies.
+
+All offline and deterministic.
+"""
+
+from __future__ import annotations
+
+import math
+
+import numpy as np
+import pandas as pd
+import pytest
+from conftest import flat_close, monthly_boundaries, path_close, synthetic_prices
+
+from strata import data, portfolio
+
+C = portfolio.PRIMARY_COST_RATE  # 0.0010, the protocol's primary cost scenario
+V0 = portfolio.DEFAULT_INITIAL_CASH  # 100,000
+
+# --- independently stated contract arithmetic -----------------------------
+
+# Fixture A: the entry equation reduces to V_plus = V0 / (1 + c).
+ENTRY_NAV = V0 / 1.001  # 99,900.099900
+ENTRY_HOLDING = ENTRY_NAV / 3  # 33,300.033300
+ENTRY_FEE = C * ENTRY_NAV  # 99.900100
+
+# Fixture B: for the spec's sign pattern, K = c * (50000 - (100000 - K) / 3), so
+# K * (1 - c/3) = c * (50000 - 100000/3). Solved here, not by the engine.
+DRIFT_FEE = C * (50_000.0 - 100_000.0 / 3) / (1 - C / 3)  # 16.672224
+DRIFT_NAV = 100_000.0 - DRIFT_FEE  # 99,983.327776
+DRIFT_TARGET = DRIFT_NAV / 3  # 33,327.775925
+
+# Fixture C: selling everything and buying a disjoint set gives V(1+c) = V_minus - cV,
+# hence V_plus = V_minus (1 - c) / (1 + c).
+REPLACEMENT_NAV = 100_000.0 * (1 - C) / (1 + C)  # 99,800.199800
+REPLACEMENT_NOTIONAL = 100_000.0 + REPLACEMENT_NAV  # 199,800.199800
+REPLACEMENT_FEE = C * REPLACEMENT_NOTIONAL  # 199.800200
+
+# Fixture D: a flat-price round trip keeps (1 - c) / (1 + c) of initial wealth.
+ROUND_TRIP_CASH = V0 * (1 - C) / (1 + C)  # 99,800.199800
+ROUND_TRIP_RETURN = (1 - C) / (1 + C) - 1  # -0.001998001998
+
+# Fixture E: a +10% path to the terminal exit.
+BOUNDARY_RETURN = 1.10 * (0.999 / 1.001) - 1  # 0.097802197802
+
+THIRDS = {"XLB": 1 / 3, "XLE": 1 / 3, "XLF": 1 / 3}
+EXACT = 1e-12  # relative tolerance for values the contract makes analytically exact
+
+
+def ledger_for(
+    calendar: pd.DataFrame,
+    *,
+    close_fn,
+    schedule,
+    liquidation: str | pd.Timestamp = None,
+    tickers=("XLB", "XLE", "XLF", "XLI"),
+    cost_rate: float = C,
+    initial_cash: float = V0,
+    strategy_id: str = "fixture",
+    risk_free: pd.DataFrame | None = None,
+) -> portfolio.Ledger:
+    """Run one scenario over synthetic prices and a monthly boundary schedule."""
+    prices = synthetic_prices(calendar, tickers=tickers, close_fn=close_fn)
+    return portfolio.run_ledger(
+        prices,
+        calendar=calendar,
+        boundaries=monthly_boundaries(calendar, schedule),
+        liquidation_session=liquidation,
+        cost_rate=cost_rate,
+        initial_cash=initial_cash,
+        strategy_id=strategy_id,
+        risk_free=risk_free,
+    )
+
+
+@pytest.fixture
+def first_sessions(portfolio_calendar):
+    """The first exchange session of each month the fixtures execute on."""
+    return {
+        f"{year}-{month:02d}": data.first_session_of_month(portfolio_calendar, year, month)
+        for year, month in ((2010, 1), (2010, 2), (2010, 3), (2010, 4), (2010, 5))
+    }
+
+
+def event_rows(ledger: portfolio.Ledger, event_type: str) -> pd.DataFrame:
+    return ledger.cost_events.loc[ledger.cost_events["event_type"] == event_type]
+
+
+# --- Fixture A: initial entry ---------------------------------------------
+
+
+def test_fixture_a_initial_entry_solves_the_contract_values():
+    """V_plus = V0 / (1 + c): purchases and the fee together exhaust the cash."""
+    solution = portfolio.solve_rebalance(
+        {}, THIRDS, cash=V0, cost_rate=C, event_type=portfolio.EVENT_ENTRY
+    )
+
+    assert solution.post_nav == pytest.approx(ENTRY_NAV, rel=EXACT)
+    assert solution.post_nav == pytest.approx(99_900.099900, abs=1e-6)
+    for ticker in THIRDS:
+        assert solution.post_values[ticker] == pytest.approx(ENTRY_HOLDING, rel=EXACT)
+        assert solution.post_values[ticker] == pytest.approx(33_300.033300, abs=1e-6)
+    assert solution.fee == pytest.approx(ENTRY_FEE, rel=EXACT)
+    assert solution.fee == pytest.approx(99.900100, abs=1e-6)
+    assert solution.traded_notional == pytest.approx(ENTRY_NAV, rel=EXACT)
+    # Purchases plus the fee are exactly the starting cash: nothing is funded outside.
+    assert solution.traded_notional + solution.fee == pytest.approx(V0, rel=EXACT)
+    assert abs(solution.cash_after) <= portfolio.tolerance(V0)
+    assert abs(solution.root_residual) <= portfolio.tolerance(V0)
+
+
+def test_fixture_a_entry_holds_exact_target_weights_and_no_negative_cash():
+    solution = portfolio.solve_rebalance({}, THIRDS, cash=V0, cost_rate=C)
+    for ticker in THIRDS:
+        assert solution.post_values[ticker] / solution.post_nav == pytest.approx(1 / 3, rel=EXACT)
+    assert solution.cash_after <= portfolio.tolerance(V0)
+    assert all(value >= 0.0 for value in solution.post_values.values())
+
+
+@pytest.mark.parametrize("scale", [0.0001, 0.37, 1.0, 12.5, 1_000.0])
+def test_fixture_a_entry_is_scale_invariant(scale):
+    """Positive rescaling changes the dollars, never the proportions."""
+    solution = portfolio.solve_rebalance({}, THIRDS, cash=V0 * scale, cost_rate=C)
+    assert solution.post_nav == pytest.approx(ENTRY_NAV * scale, rel=EXACT)
+    assert solution.fee == pytest.approx(ENTRY_FEE * scale, rel=EXACT)
+    assert solution.post_nav / (V0 * scale) == pytest.approx(1 / 1.001, rel=EXACT)
+
+
+def test_fixture_a_entry_through_the_ledger(portfolio_calendar, first_sessions):
+    ledger = ledger_for(
+        portfolio_calendar,
+        close_fn=flat_close(),
+        schedule={"2010-01": THIRDS},
+        liquidation=first_sessions["2010-02"],
+    )
+    entry = event_rows(ledger, portfolio.EVENT_ENTRY).iloc[0]
+
+    assert entry["pre_nav"] == pytest.approx(V0, rel=EXACT)
+    assert entry["post_nav"] == pytest.approx(ENTRY_NAV, rel=EXACT)
+    assert entry["fee"] == pytest.approx(ENTRY_FEE, rel=EXACT)
+    assert entry["cash_before"] == pytest.approx(V0, rel=EXACT)
+    assert abs(entry["cash_after"]) <= portfolio.tolerance(V0)
+    # The first daily row's marked NAV is the pre-trade cash anchor.
+    first = ledger.daily_nav.iloc[0]
+    assert first["marked_nav"] == pytest.approx(V0, rel=EXACT)
+    assert first["event_type"] == portfolio.EVENT_ENTRY
+    assert first["post_event_nav"] == pytest.approx(ENTRY_NAV, rel=EXACT)
+
+
+# --- Fixture B: drift with unchanged target weights -----------------------
+
+
+def test_fixture_b_unchanged_targets_still_require_trades():
+    """Drifted weights (0.40, 0.35, 0.25) are rebalanced back to thirds."""
+    pre = {"A": 40_000.0, "B": 35_000.0, "C": 25_000.0}
+    solution = portfolio.solve_rebalance(pre, {"A": 1 / 3, "B": 1 / 3, "C": 1 / 3}, cost_rate=C)
+
+    assert solution.pre_nav == pytest.approx(100_000.0, rel=EXACT)
+    assert solution.fee == pytest.approx(DRIFT_FEE, rel=EXACT)
+    assert solution.fee == pytest.approx(16.672224, abs=1e-6)
+    assert solution.post_nav == pytest.approx(DRIFT_NAV, rel=EXACT)
+    assert solution.post_nav == pytest.approx(99_983.327776, abs=1e-6)
+    for ticker in pre:
+        assert solution.post_values[ticker] == pytest.approx(DRIFT_TARGET, rel=EXACT)
+        assert solution.post_values[ticker] == pytest.approx(33_327.775925, abs=1e-6)
+
+
+def test_fixture_b_trades_and_notional_match_the_contract():
+    pre = {"A": 40_000.0, "B": 35_000.0, "C": 25_000.0}
+    solution = portfolio.solve_rebalance(pre, {"A": 1 / 3, "B": 1 / 3, "C": 1 / 3}, cost_rate=C)
+
+    assert solution.trades["A"] == pytest.approx(DRIFT_TARGET - 40_000.0, rel=EXACT)
+    assert solution.trades["A"] == pytest.approx(-6_672.224075, abs=1e-6)
+    assert solution.trades["B"] == pytest.approx(-1_672.224075, abs=1e-6)
+    assert solution.trades["C"] == pytest.approx(+8_327.775925, abs=1e-6)
+    expected_notional = (
+        (40_000.0 - DRIFT_TARGET) + (35_000.0 - DRIFT_TARGET) + (DRIFT_TARGET - 25_000.0)
+    )
+    assert solution.traded_notional == pytest.approx(expected_notional, rel=EXACT)
+    assert solution.traded_notional == pytest.approx(16_672.224075, abs=1e-6)
+    # The net sale proceeds fund the fee exactly: two sales, one purchase, no cash left.
+    sales = -(solution.trades["A"] + solution.trades["B"])
+    assert sales - solution.trades["C"] == pytest.approx(solution.fee, rel=1e-9)
+    assert abs(solution.root_residual) <= portfolio.tolerance(solution.pre_nav)
+    assert abs(solution.cash_residual) <= portfolio.tolerance(solution.pre_nav)
+
+
+def test_fixture_b_arises_from_the_stated_return_path():
+    """+20%, +5% and -25% on three equal holdings produce (40000, 35000, 25000)."""
+    equal = 100_000.0 / 3
+    assert equal * 1.20 == pytest.approx(40_000.0, rel=EXACT)
+    assert equal * 1.05 == pytest.approx(35_000.0, rel=EXACT)
+    assert equal * 0.75 == pytest.approx(25_000.0, rel=EXACT)
+    drifted = portfolio.solve_rebalance(
+        {"A": equal * 1.20, "B": equal * 1.05, "C": equal * 0.75},
+        {"A": 1 / 3, "B": 1 / 3, "C": 1 / 3},
+        cost_rate=C,
+    )
+    assert drifted.post_nav == pytest.approx(DRIFT_NAV, rel=1e-9)
+    assert drifted.pre_values["A"] / drifted.pre_nav == pytest.approx(0.40, rel=1e-9)
+    assert drifted.pre_values["B"] / drifted.pre_nav == pytest.approx(0.35, rel=1e-9)
+    assert drifted.pre_values["C"] / drifted.pre_nav == pytest.approx(0.25, rel=1e-9)
+
+
+def test_a_portfolio_already_at_its_targets_trades_nothing():
+    """The solver's exact no-trade root: V_plus = V_minus, D = 0, K = 0."""
+    at_target = {"A": 11_111.0, "B": 11_111.0, "C": 11_111.0}
+    solution = portfolio.solve_rebalance(
+        at_target, {"A": 1 / 3, "B": 1 / 3, "C": 1 / 3}, cost_rate=C
+    )
+    assert solution.traded_notional == 0.0
+    assert solution.fee == 0.0
+    assert solution.post_nav == pytest.approx(solution.pre_nav, rel=EXACT)
+    assert solution.traded_notional_ratio == 0.0
+    assert all(trade == pytest.approx(0.0, abs=1e-9) for trade in solution.trades.values())
+
+
+# --- Fixture C: complete replacement --------------------------------------
+
+
+def test_fixture_c_complete_replacement_pays_on_both_legs():
+    pre = {"A": 30_000.0, "B": 45_000.0, "C": 25_000.0, "D": 0.0, "E": 0.0, "F": 0.0}
+    solution = portfolio.solve_rebalance(pre, {"D": 1 / 3, "E": 1 / 3, "F": 1 / 3}, cost_rate=C)
+
+    assert solution.post_nav == pytest.approx(REPLACEMENT_NAV, rel=EXACT)
+    assert solution.post_nav == pytest.approx(99_800.199800, abs=1e-6)
+    assert solution.traded_notional == pytest.approx(REPLACEMENT_NOTIONAL, rel=EXACT)
+    assert solution.traded_notional == pytest.approx(199_800.199800, abs=1e-6)
+    assert solution.fee == pytest.approx(REPLACEMENT_FEE, rel=EXACT)
+    assert solution.fee == pytest.approx(199.800200, abs=1e-6)
+    # Sales are the whole old portfolio; purchases are reduced to fund the fee.
+    sales = -sum(trade for trade in solution.trades.values() if trade < 0)
+    purchases = sum(trade for trade in solution.trades.values() if trade > 0)
+    assert sales == pytest.approx(100_000.0, rel=EXACT)
+    assert purchases == pytest.approx(REPLACEMENT_NAV, rel=EXACT)
+    assert sales - purchases == pytest.approx(solution.fee, rel=1e-9)
+
+
+def test_fixture_c_costs_about_twenty_basis_points_not_two_hundred_dollars():
+    """The fee is charged on both legs, so it is not the single-leg 200 dollars."""
+    pre = {"A": 30_000.0, "B": 45_000.0, "C": 25_000.0}
+    solution = portfolio.solve_rebalance(pre, {"D": 1 / 3, "E": 1 / 3, "F": 1 / 3}, cost_rate=C)
+    assert solution.fee > 199.0
+    assert solution.fee != pytest.approx(200.0, abs=1e-3)
+    assert solution.traded_notional_ratio == pytest.approx(1.998001998, abs=1e-9)
+    assert solution.half_turnover_ratio == pytest.approx(0.999000999, abs=1e-9)
+
+
+def test_partial_overlap_nets_dollar_changes_before_fees():
+    """Only the actual dollar change of an overlapping holding is charged."""
+    pre = {"A": 40_000.0, "B": 30_000.0, "C": 30_000.0, "D": 0.0}
+    weights = {"B": 0.5, "C": 0.2, "D": 0.3}
+    solution = portfolio.solve_rebalance(pre, weights, cost_rate=C)
+
+    post = solution.post_nav
+    expected = {
+        "A": -40_000.0,
+        "B": 0.5 * post - 30_000.0,
+        "C": 0.2 * post - 30_000.0,
+        "D": 0.3 * post,
+    }
+    for ticker, trade in expected.items():
+        assert solution.trades[ticker] == pytest.approx(trade, rel=1e-9)
+    assert solution.traded_notional == pytest.approx(
+        sum(abs(trade) for trade in expected.values()), rel=1e-9
+    )
+    assert solution.fee == pytest.approx(C * solution.traded_notional, rel=EXACT)
+    # B's full 50% target is not traded, only its change from 30,000.
+    assert abs(solution.trades["B"]) < 0.5 * post
+    assert abs(solution.root_residual) <= portfolio.tolerance(solution.pre_nav)
+
+
+# --- Fixture D: liquidation and the flat-price round trip ------------------
+
+
+def test_fixture_d_liquidating_a_marked_portfolio_costs_exactly_the_fee():
+    """100,000 of marked holdings at 10 bps leaves 99,900 in cash."""
+    solution = portfolio.solve_liquidation(
+        {"A": 50_000.0, "B": 30_000.0, "C": 20_000.0}, cost_rate=C
+    )
+    assert solution.fee == pytest.approx(100.0, rel=EXACT)
+    assert solution.cash_after == pytest.approx(99_900.0, rel=EXACT)
+    assert solution.post_nav == pytest.approx(99_900.0, rel=EXACT)
+    assert solution.traded_notional == pytest.approx(100_000.0, rel=EXACT)
+    assert all(value == 0.0 for value in solution.post_values.values())
+    assert solution.event_type == portfolio.EVENT_LIQUIDATION
+
+
+def test_fixture_d_liquidating_fixture_as_holdings_is_a_different_number():
+    """Fixture A's holdings are already cost-reduced, so they realize less."""
+    entry = portfolio.solve_rebalance({}, THIRDS, cash=V0, cost_rate=C)
+    exit_solution = portfolio.solve_liquidation(dict(entry.post_values), cost_rate=C)
+
+    assert exit_solution.cash_after == pytest.approx(ROUND_TRIP_CASH, rel=EXACT)
+    assert exit_solution.cash_after == pytest.approx(99_800.199800, abs=1e-6)
+    assert exit_solution.cash_after != pytest.approx(99_900.0, abs=1.0)
+    # Each leg is charged once, and the two fees are equal on a flat path.
+    assert entry.fee == pytest.approx(ENTRY_FEE, rel=EXACT)
+    assert exit_solution.fee == pytest.approx(ENTRY_FEE, rel=EXACT)
+    assert entry.fee + exit_solution.fee == pytest.approx(2 * 99.900100, abs=1e-6)
+
+
+def test_fixture_d_flat_price_round_trip_through_the_ledger(portfolio_calendar, first_sessions):
+    ledger = ledger_for(
+        portfolio_calendar,
+        close_fn=flat_close(),
+        schedule={"2010-01": THIRDS},
+        liquidation=first_sessions["2010-03"],
+    )
+    assert ledger.final_cash == pytest.approx(ROUND_TRIP_CASH, rel=EXACT)
+    assert ledger.final_cash == pytest.approx(99_800.199800, abs=1e-6)
+    assert ledger.wealth_return == pytest.approx(ROUND_TRIP_RETURN, rel=1e-9)
+    assert ledger.wealth_return == pytest.approx(-0.001998001998, abs=1e-12)
+    # Exactly two fee events, and no third charged on holding the resulting cash.
+    assert list(ledger.cost_events["event_type"]) == [
+        portfolio.EVENT_ENTRY,
+        portfolio.EVENT_LIQUIDATION,
+    ]
+    assert ledger.total_fees == pytest.approx(2 * ENTRY_FEE, rel=EXACT)
+    assert float(ledger.daily_nav["fee"].sum()) == pytest.approx(ledger.total_fees, rel=EXACT)
+
+
+def test_no_new_portfolio_is_opened_at_the_terminal_boundary(portfolio_calendar, first_sessions):
+    ledger = ledger_for(
+        portfolio_calendar,
+        close_fn=flat_close(),
+        schedule={"2010-01": THIRDS, "2010-02": THIRDS},
+        liquidation=first_sessions["2010-03"],
+    )
+    last = ledger.daily_nav.iloc[-1]
+    assert last["event_type"] == portfolio.EVENT_LIQUIDATION
+    assert last["risky_value"] == pytest.approx(0.0, abs=1e-9)
+    assert last["cash"] == pytest.approx(ledger.final_cash, rel=EXACT)
+    final_holdings = ledger.holdings.loc[
+        (ledger.holdings["session_date"] == last["session_date"])
+        & (ledger.holdings["event_phase"] == portfolio.PHASE_POST)
+    ]
+    assert (final_holdings["value"] == 0.0).all()
+    assert (final_holdings["units"] == 0.0).all()
+    # The liquidation session carries no entry or rebalance.
+    assert ledger.cost_events.loc[
+        ledger.cost_events["boundary"] == last["session_date"], "event_type"
+    ].tolist() == [portfolio.EVENT_LIQUIDATION]
+
+
+# --- Fixture E: boundary return attribution -------------------------------
+
+
+def test_fixture_e_terminal_interval_return_is_exact(portfolio_calendar, first_sessions):
+    """A +10% path from fixture A's entry to the terminal exit."""
+    exit_session = first_sessions["2010-03"]
+    sessions = list(data.session_index(portfolio_calendar))
+    entry_index = sessions.index(first_sessions["2010-01"])
+    exit_index = sessions.index(exit_session)
+    levels = [100.0] * (exit_index + 1)
+    for position in range(entry_index + 1, exit_index + 1):
+        levels[position] = 110.0
+
+    ledger = ledger_for(
+        portfolio_calendar,
+        close_fn=path_close({ticker: levels for ticker in THIRDS}),
+        schedule={"2010-01": THIRDS},
+        liquidation=exit_session,
+    )
+    interval = ledger.interval_returns.iloc[0]
+
+    assert interval["net_return"] == pytest.approx(BOUNDARY_RETURN, rel=1e-12)
+    assert interval["net_return"] == pytest.approx(0.097802197802, abs=1e-12)
+    assert interval["start_nav"] == pytest.approx(V0, rel=EXACT)
+    assert interval["end_nav"] == pytest.approx(ENTRY_NAV * 1.10 * 0.999, rel=EXACT)
+    assert bool(interval["terminal"])
+    assert ledger.final_cash == pytest.approx(ENTRY_NAV * 1.10 * 0.999, rel=EXACT)
+    # Exit value before liquidation, then the terminal fee on that value.
+    liquidation = event_rows(ledger, portfolio.EVENT_LIQUIDATION).iloc[0]
+    assert liquidation["pre_nav"] == pytest.approx(ENTRY_NAV * 1.10, rel=EXACT)
+    assert liquidation["fee"] == pytest.approx(C * ENTRY_NAV * 1.10, rel=EXACT)
+
+
+def test_old_holdings_earn_the_execution_day_return_and_new_ones_do_not(
+    portfolio_calendar, first_sessions
+):
+    """The jump on a rebalance session accrues to what was held, not to what is bought."""
+    sessions = list(data.session_index(portfolio_calendar))
+    entry_index = sessions.index(first_sessions["2010-01"])
+    rebalance_index = sessions.index(first_sessions["2010-02"])
+    terminal = first_sessions["2010-03"]
+    terminal_index = sessions.index(terminal)
+
+    # XLB is held first and jumps 50% on the rebalance session; XLI is bought there and
+    # doubles on that same session, which the new holding must not receive.
+    xlb = [100.0] * (terminal_index + 1)
+    xli = [100.0] * (terminal_index + 1)
+    for position in range(rebalance_index, terminal_index + 1):
+        xlb[position] = 150.0
+        xli[position] = 200.0
+
+    ledger = ledger_for(
+        portfolio_calendar,
+        close_fn=path_close({"XLB": xlb, "XLI": xli}),
+        schedule={"2010-01": {"XLB": 1.0}, "2010-02": {"XLI": 1.0}},
+        liquidation=terminal,
+    )
+    rebalance = event_rows(ledger, portfolio.EVENT_REBALANCE).iloc[0]
+
+    # Marked pre-trade NAV carries XLB's execution-day +50%.
+    assert rebalance["pre_nav"] == pytest.approx(ENTRY_NAV * 1.5, rel=EXACT)
+    expected_post = ENTRY_NAV * 1.5 * (1 - C) / (1 + C)
+    assert rebalance["post_nav"] == pytest.approx(expected_post, rel=EXACT)
+
+    # The new XLI holding is worth exactly the solved NAV at that close, and XLI's own
+    # +100% on that session does not touch it.
+    nav = ledger.daily_nav.set_index("session_date")
+    assert nav.loc[sessions[rebalance_index], "post_event_nav"] == pytest.approx(
+        expected_post, rel=EXACT
+    )
+    assert nav.loc[sessions[rebalance_index + 1], "marked_nav"] == pytest.approx(
+        expected_post, rel=EXACT
+    )
+    assert ledger.final_cash == pytest.approx(expected_post * (1 - C), rel=EXACT)
+    assert entry_index < rebalance_index
+
+
+def test_multiple_intervals_telescope_to_final_wealth(portfolio_calendar, first_sessions):
+    sessions = list(data.session_index(portfolio_calendar))
+    terminal = first_sessions["2010-04"]
+    levels = [100.0 + 0.5 * position for position in range(len(sessions))]
+
+    ledger = ledger_for(
+        portfolio_calendar,
+        close_fn=path_close({"XLB": levels, "XLE": list(reversed(levels))}),
+        schedule={
+            "2010-01": THIRDS,
+            "2010-02": {"XLB": 0.5, "XLI": 0.5},
+            "2010-03": {"XLE": 0.25, "XLF": 0.25, "XLI": 0.5},
+        },
+        liquidation=terminal,
+    )
+    assert len(ledger.interval_returns) == 3
+    compounded = float(np.prod(1.0 + ledger.interval_returns["net_return"].to_numpy()))
+    assert compounded == pytest.approx(ledger.final_cash / V0, rel=1e-12)
+    assert ledger.compounded_interval_return == pytest.approx(ledger.wealth_return, rel=1e-12)
+    assert abs(ledger.interval_reconciliation_residual) <= portfolio.tolerance(1.0)
+    # One interval's exit NAV is the next one's start NAV, so no fee is double counted.
+    rows = ledger.interval_returns
+    for position in range(len(rows) - 1):
+        assert rows.iloc[position]["end_nav"] == pytest.approx(
+            rows.iloc[position + 1]["start_nav"], rel=EXACT
+        )
+    assert bool(rows.iloc[-1]["terminal"])
+    assert not rows.iloc[:-1]["terminal"].any()
+
+
+def test_each_internal_fee_is_charged_exactly_once(portfolio_calendar, first_sessions):
+    ledger = ledger_for(
+        portfolio_calendar,
+        close_fn=path_close({"XLB": [100.0 + position for position in range(200)]}),
+        schedule={"2010-01": THIRDS, "2010-02": THIRDS, "2010-03": THIRDS},
+        liquidation=first_sessions["2010-04"],
+    )
+    assert len(ledger.cost_events) == 4
+    assert not ledger.cost_events["boundary"].duplicated().any()
+    assert float(ledger.daily_nav["fee"].sum()) == pytest.approx(ledger.total_fees, rel=EXACT)
+    # A fee appears on its own boundary and nowhere else.
+    fee_sessions = set(ledger.daily_nav.loc[ledger.daily_nav["fee"] > 0, "session_date"])
+    assert fee_sessions == set(ledger.cost_events["boundary"])
+    # Each cohort's own entry fee sits inside its interval, never in its neighbour's.
+    for row in ledger.cost_events.itertuples(index=False):
+        if row.event_type == portfolio.EVENT_LIQUIDATION:
+            continue
+        assert row.pre_nav - row.fee == pytest.approx(row.post_nav, rel=1e-9)
+
+
+def test_fee_events_remain_visible_in_the_daily_path(portfolio_calendar, first_sessions):
+    """Flat prices: every drawdown in the daily path is a fee, and it is visible."""
+    ledger = ledger_for(
+        portfolio_calendar,
+        close_fn=flat_close(),
+        schedule={"2010-01": THIRDS},
+        liquidation=first_sessions["2010-03"],
+    )
+    # Interleave the marked and post-event values into the event path a drawdown walks.
+    path = [V0]
+    for row in ledger.daily_nav.itertuples(index=False):
+        path.extend([row.marked_nav, row.post_event_nav])
+    running_max = np.maximum.accumulate(np.asarray(path))
+    drawdown = float(np.min(np.asarray(path) / running_max - 1.0))
+
+    assert drawdown < 0.0
+    assert drawdown == pytest.approx(ROUND_TRIP_RETURN, rel=1e-9)
+    entry = ledger.daily_nav.iloc[0]
+    assert entry["post_event_nav"] < entry["marked_nav"]
+
+
+# --- the exact solver -----------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("pre", "weights"),
+    [
+        ({"A": 0.0, "B": 0.0}, {"A": 0.5, "B": 0.5}),
+        ({"A": 100.0, "B": 0.0}, {"A": 0.5, "B": 0.5}),
+        ({"A": 1e-9, "B": 1e9}, {"A": 0.5, "B": 0.5}),
+        ({"A": 33.0, "B": 33.0, "C": 34.0}, {"A": 1 / 3, "B": 1 / 3, "C": 1 / 3}),
+        ({"A": 70.0, "B": 30.0}, {"A": 0.3, "B": 0.7}),
+        ({"A": 50.0, "B": 50.0}, {"C": 1.0}),
+        ({"A": 1.0, "B": 2.0, "C": 3.0, "D": 4.0}, {"A": 0.1, "B": 0.2, "C": 0.3, "D": 0.4}),
+    ],
+)
+@pytest.mark.parametrize("cost_rate", portfolio.COST_SCENARIOS)
+def test_the_solved_root_satisfies_the_contract_equation(pre, weights, cost_rate):
+    """Check the equation itself, independently of how the root was found."""
+    cash = 10.0
+    solution = portfolio.solve_rebalance(pre, weights, cash=cash, cost_rate=cost_rate)
+    pre_nav = cash + sum(pre.values())
+    restated = solution.post_nav + cost_rate * math.fsum(
+        abs(weights.get(ticker, 0.0) * solution.post_nav - value)
+        for ticker, value in solution.pre_values.items()
+    )
+    assert restated == pytest.approx(pre_nav, rel=1e-12)
+    assert 0.0 <= solution.post_nav <= pre_nav + portfolio.tolerance(pre_nav)
+    assert solution.fee == pytest.approx(cost_rate * solution.traded_notional, rel=EXACT)
+    assert abs(solution.cash_residual) <= portfolio.tolerance(pre_nav)
+    assert solution.post_nav == pytest.approx(pre_nav - solution.fee, rel=1e-12)
+
+
+def test_zero_cost_preserves_wealth_exactly():
+    solution = portfolio.solve_rebalance(
+        {"A": 40_000.0, "B": 35_000.0, "C": 25_000.0},
+        {"A": 1 / 3, "B": 1 / 3, "C": 1 / 3},
+        cost_rate=0.0,
+    )
+    assert solution.post_nav == solution.pre_nav
+    assert solution.fee == 0.0
+    assert solution.root_residual == 0.0
+    assert solution.traded_notional > 0.0
+    liquidation = portfolio.solve_liquidation({"A": 100_000.0}, cost_rate=0.0)
+    assert liquidation.cash_after == 100_000.0
+    assert liquidation.fee == 0.0
+
+
+def test_zero_cost_conservation_through_the_ledger(portfolio_calendar, first_sessions):
+    ledger = ledger_for(
+        portfolio_calendar,
+        close_fn=flat_close(),
+        schedule={"2010-01": THIRDS, "2010-02": {"XLE": 0.5, "XLI": 0.5}},
+        liquidation=first_sessions["2010-03"],
+        cost_rate=0.0,
+    )
+    assert ledger.final_cash == pytest.approx(V0, rel=EXACT)
+    assert ledger.total_fees == 0.0
+    assert ledger.wealth_return == pytest.approx(0.0, abs=1e-12)
+    # With no fee, every event preserves NAV to within the contract's tolerance; the
+    # residue is the representation of a third of a dollar, not an accounting loss.
+    drift = (ledger.daily_nav["marked_nav"] - ledger.daily_nav["post_event_nav"]).abs()
+    assert float(drift.max()) <= portfolio.tolerance(V0)
+
+
+def test_holdings_stay_fractional_and_unrounded(portfolio_calendar, first_sessions):
+    ledger = ledger_for(
+        portfolio_calendar,
+        close_fn=flat_close(level=137.4231),
+        schedule={"2010-01": THIRDS},
+        liquidation=first_sessions["2010-02"],
+    )
+    post = ledger.holdings.loc[
+        (ledger.holdings["event_phase"] == portfolio.PHASE_POST)
+        & (ledger.holdings["ticker"] == "XLB")
+    ].iloc[0]
+    assert post["value"] == pytest.approx(ENTRY_HOLDING, rel=EXACT)
+    assert post["value"] != round(float(post["value"]), 2)
+    assert post["units"] == pytest.approx(ENTRY_HOLDING / 137.4231, rel=EXACT)
+    assert post["units"] != round(float(post["units"]), 4)
+
+
+# --- rejected inputs ------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "weights",
+    [
+        {"A": -0.5, "B": 1.5},
+        {"A": float("nan"), "B": 1.0},
+        {"A": float("inf"), "B": 0.0},
+        {"A": 0.5, "B": 0.4},
+        {"A": 0.6, "B": 0.6},
+        {},
+    ],
+)
+def test_invalid_target_weights_are_rejected(weights):
+    with pytest.raises(data.DataContractError) as excinfo:
+        portfolio.solve_rebalance({"A": 100.0, "B": 100.0}, weights, cost_rate=C)
+    assert excinfo.value.rules <= {"portfolio.invalid_weight", "portfolio.weight_sum"}
+    assert excinfo.value.rules
+
+
+@pytest.mark.parametrize("cost_rate", [-0.001, 1.0, 1.5, float("nan"), float("inf")])
+def test_a_cost_rate_outside_the_unit_interval_is_rejected(cost_rate):
+    with pytest.raises(data.DataContractError) as excinfo:
+        portfolio.solve_rebalance({}, {"A": 1.0}, cash=V0, cost_rate=cost_rate)
+    assert excinfo.value.rules == {"portfolio.cost_rate_range"}
+
+
+@pytest.mark.parametrize("initial_cash", [0.0, -100.0, float("nan"), float("inf")])
+def test_nonpositive_initial_cash_is_rejected(portfolio_calendar, first_sessions, initial_cash):
+    with pytest.raises(data.DataContractError) as excinfo:
+        ledger_for(
+            portfolio_calendar,
+            close_fn=flat_close(),
+            schedule={"2010-01": THIRDS},
+            liquidation=first_sessions["2010-02"],
+            initial_cash=initial_cash,
+        )
+    assert excinfo.value.rules == {"portfolio.nonpositive_nav"}
+
+
+def test_a_nonpositive_pre_trade_nav_is_rejected():
+    with pytest.raises(data.DataContractError) as excinfo:
+        portfolio.solve_rebalance({"A": 0.0}, {"A": 1.0}, cash=0.0, cost_rate=C)
+    assert excinfo.value.rules == {"portfolio.nonpositive_nav"}
+
+
+def test_a_negative_pre_trade_holding_is_rejected():
+    with pytest.raises(data.DataContractError) as excinfo:
+        portfolio.solve_rebalance({"A": -1.0, "B": 100.0}, {"A": 0.5, "B": 0.5}, cost_rate=C)
+    assert excinfo.value.rules == {"portfolio.invalid_pre_value"}
+
+
+@pytest.mark.parametrize("level", [0.0, -100.0, float("nan"), float("inf")])
+def test_nonpositive_or_nonfinite_prices_are_rejected(portfolio_calendar, first_sessions, level):
+    def close(ticker, session, index):
+        return level if ticker == "XLE" and index == 5 else 100.0
+
+    with pytest.raises(data.DataContractError) as excinfo:
+        ledger_for(
+            portfolio_calendar,
+            close_fn=close,
+            schedule={"2010-01": THIRDS},
+            liquidation=first_sessions["2010-02"],
+        )
+    assert excinfo.value.rules == {"daily_prices.nonpositive_price"}
+
+
+def test_a_missing_price_row_is_rejected(portfolio_calendar, first_sessions):
+    """A gap inside the run window is an error, never forward-filled."""
+    prices = synthetic_prices(
+        portfolio_calendar, tickers=("XLB", "XLE", "XLF"), close_fn=flat_close()
+    )
+    inside_window = pd.Timestamp("2010-01-15")
+    assert first_sessions["2010-01"] < inside_window < first_sessions["2010-02"]
+    dropped = prices.loc[
+        ~((prices["ticker"] == "XLE") & (prices["session_date"] == inside_window))
+    ].reset_index(drop=True)
+    with pytest.raises(data.DataContractError) as excinfo:
+        portfolio.run_ledger(
+            dropped,
+            calendar=portfolio_calendar,
+            boundaries=monthly_boundaries(portfolio_calendar, {"2010-01": THIRDS}),
+            liquidation_session=first_sessions["2010-02"],
+            cost_rate=C,
+            strategy_id="fixture",
+        )
+    assert excinfo.value.rules <= {"daily_prices.missing_price", "daily_prices.missing_session"}
+    assert excinfo.value.rules
+
+
+def test_duplicate_price_keys_are_rejected(portfolio_calendar, first_sessions):
+    prices = synthetic_prices(
+        portfolio_calendar, tickers=("XLB", "XLE", "XLF"), close_fn=flat_close()
+    )
+    doubled = pd.concat([prices, prices.iloc[[0]]], ignore_index=True)
+    with pytest.raises(data.DataContractError) as excinfo:
+        portfolio.run_ledger(
+            doubled,
+            calendar=portfolio_calendar,
+            boundaries=monthly_boundaries(portfolio_calendar, {"2010-01": THIRDS}),
+            liquidation_session=first_sessions["2010-02"],
+            cost_rate=C,
+            strategy_id="fixture",
+        )
+    assert excinfo.value.rules == {"daily_prices.duplicate_key"}
+
+
+def test_unsorted_price_rows_give_the_identical_ledger(portfolio_calendar, first_sessions):
+    """Row order is incidental; the keys identify the price."""
+    prices = synthetic_prices(
+        portfolio_calendar,
+        tickers=("XLB", "XLE", "XLF"),
+        close_fn=path_close({"XLB": [100.0 + position for position in range(200)]}),
+    )
+    arguments = {
+        "calendar": portfolio_calendar,
+        "boundaries": monthly_boundaries(
+            portfolio_calendar, {"2010-01": THIRDS, "2010-02": THIRDS}
+        ),
+        "liquidation_session": first_sessions["2010-03"],
+        "cost_rate": C,
+        "strategy_id": "fixture",
+    }
+    ordered = portfolio.run_ledger(prices, **arguments)
+    shuffled = portfolio.run_ledger(
+        prices.sample(frac=1.0, random_state=20100104).reset_index(drop=True), **arguments
+    )
+    assert shuffled.final_cash == ordered.final_cash
+    pd.testing.assert_frame_equal(shuffled.daily_nav, ordered.daily_nav)
+    pd.testing.assert_frame_equal(shuffled.holdings, ordered.holdings)
+    pd.testing.assert_frame_equal(shuffled.cost_events, ordered.cost_events)
+    pd.testing.assert_frame_equal(shuffled.interval_returns, ordered.interval_returns)
+
+
+def test_a_boundary_off_the_calendar_is_rejected(portfolio_calendar, first_sessions):
+    """2010-01-01 is a holiday and 2010-01-02 a Saturday: neither executes a trade."""
+    prices = synthetic_prices(
+        portfolio_calendar, tickers=("XLB", "XLE", "XLF"), close_fn=flat_close()
+    )
+    for closed in ("2010-01-01", "2010-01-02", "2010-01-18"):
+        with pytest.raises(data.DataContractError) as excinfo:
+            portfolio.run_ledger(
+                prices,
+                calendar=portfolio_calendar,
+                boundaries=[
+                    portfolio.Boundary(pd.Timestamp("2010-01-01"), pd.Timestamp(closed), THIRDS)
+                ],
+                liquidation_session=first_sessions["2010-02"],
+                cost_rate=C,
+                strategy_id="fixture",
+            )
+        assert excinfo.value.rules == {"portfolio.session_not_in_calendar"}
+
+
+def test_duplicated_unordered_and_late_boundaries_are_rejected(portfolio_calendar, first_sessions):
+    prices = synthetic_prices(
+        portfolio_calendar, tickers=("XLB", "XLE", "XLF"), close_fn=flat_close()
+    )
+    january, february, march = (
+        first_sessions[month] for month in ("2010-01", "2010-02", "2010-03")
+    )
+
+    def attempt(boundaries, liquidation):
+        with pytest.raises(data.DataContractError) as excinfo:
+            portfolio.run_ledger(
+                prices,
+                calendar=portfolio_calendar,
+                boundaries=boundaries,
+                liquidation_session=liquidation,
+                cost_rate=C,
+                strategy_id="fixture",
+            )
+        return excinfo.value.rules
+
+    one = portfolio.Boundary(pd.Timestamp("2010-01-01"), january, THIRDS)
+    two = portfolio.Boundary(pd.Timestamp("2010-02-01"), february, THIRDS)
+
+    assert attempt([one, one], march) == {"portfolio.duplicate_boundary"}
+    assert attempt([two, one], march) == {"portfolio.boundary_order"}
+    assert attempt(
+        [one, portfolio.Boundary(pd.Timestamp("2010-01-01"), february, THIRDS)], march
+    ) == {"portfolio.duplicate_entry_month"}
+    assert attempt(
+        [
+            portfolio.Boundary(pd.Timestamp("2010-02-01"), january, THIRDS),
+            portfolio.Boundary(pd.Timestamp("2010-01-01"), february, THIRDS),
+        ],
+        march,
+    ) == {"portfolio.entry_month_order"}
+    # The terminal exit must follow the last boundary, not coincide with it.
+    assert attempt([one, two], february) == {"portfolio.liquidation_order"}
+    assert attempt([one, two], january) == {"portfolio.liquidation_order"}
+    assert attempt([], march) == {"portfolio.no_boundaries"}
+
+
+def test_a_target_on_an_unpriced_ticker_is_rejected(portfolio_calendar, first_sessions):
+    prices = synthetic_prices(
+        portfolio_calendar, tickers=("XLB", "XLE", "XLF"), close_fn=flat_close()
+    )
+    with pytest.raises(data.DataContractError) as excinfo:
+        portfolio.run_ledger(
+            prices,
+            calendar=portfolio_calendar,
+            boundaries=monthly_boundaries(portfolio_calendar, {"2010-01": {"SPY": 1.0}}),
+            liquidation_session=first_sessions["2010-02"],
+            cost_rate=C,
+            strategy_id="fixture",
+        )
+    assert excinfo.value.rules == {"portfolio.unknown_ticker"}
+    assert "SPY" in str(excinfo.value)
+
+
+def test_a_missing_strategy_id_is_rejected(portfolio_calendar, first_sessions):
+    with pytest.raises(data.DataContractError) as excinfo:
+        ledger_for(
+            portfolio_calendar,
+            close_fn=flat_close(),
+            schedule={"2010-01": THIRDS},
+            liquidation=first_sessions["2010-02"],
+            strategy_id="   ",
+        )
+    assert excinfo.value.rules == {"portfolio.missing_strategy_id"}
+
+
+# --- ledger shape and reconciliation --------------------------------------
+
+
+@pytest.fixture
+def worked_ledger(portfolio_calendar, first_sessions):
+    """A three-cohort run on a changing return path, for the ledger-shape checks."""
+    sessions = list(data.session_index(portfolio_calendar))
+    return ledger_for(
+        portfolio_calendar,
+        close_fn=path_close(
+            {
+                "XLB": [100.0 * (1.0 + 0.004 * position) for position in range(len(sessions))],
+                "XLE": [100.0 * (1.0 - 0.002 * position) for position in range(len(sessions))],
+                "XLF": [
+                    100.0 + 7.0 * math.sin(position / 5.0) for position in range(len(sessions))
+                ],
+            }
+        ),
+        schedule={
+            "2010-01": THIRDS,
+            "2010-02": {"XLB": 0.5, "XLE": 0.3, "XLI": 0.2},
+            "2010-03": {"XLF": 1.0},
+        },
+        liquidation=first_sessions["2010-04"],
+    )
+
+
+def test_the_ledger_tables_carry_their_contract_columns_and_keys(worked_ledger):
+    assert list(worked_ledger.daily_nav.columns) == list(portfolio.DAILY_NAV_COLUMNS)
+    assert list(worked_ledger.holdings.columns) == list(portfolio.HOLDINGS_COLUMNS)
+    assert list(worked_ledger.trades.columns) == list(portfolio.TRADES_COLUMNS)
+    assert list(worked_ledger.cost_events.columns) == list(portfolio.COST_EVENTS_COLUMNS)
+    assert list(worked_ledger.interval_returns.columns) == list(portfolio.INTERVAL_RETURNS_COLUMNS)
+    for frame, key in (
+        (worked_ledger.daily_nav, portfolio.DAILY_NAV_KEY),
+        (worked_ledger.holdings, portfolio.HOLDINGS_KEY),
+        (worked_ledger.trades, portfolio.TRADES_KEY),
+        (worked_ledger.cost_events, portfolio.COST_EVENTS_KEY),
+        (worked_ledger.interval_returns, portfolio.INTERVAL_RETURNS_KEY),
+    ):
+        assert not frame.duplicated(subset=list(key)).any()
+    assert set(worked_ledger.daily_nav["event_type"]) <= set(portfolio.EVENT_TYPES)
+    assert set(worked_ledger.holdings["event_phase"]) == set(portfolio.EVENT_PHASES)
+    assert worked_ledger.daily_nav["session_date"].dtype == data.SESSION_DATE_DTYPE
+    assert str(worked_ledger.interval_returns["entry_at"].dtype.tz) == "UTC"
+
+
+def test_every_session_records_both_phases_and_reconciles(worked_ledger):
+    nav = worked_ledger.daily_nav.set_index("session_date")
+    holdings = worked_ledger.holdings
+    for phase, column in ((portfolio.PHASE_POST, "post_event_nav"),):
+        summed = (
+            holdings.loc[holdings["event_phase"] == phase].groupby("session_date")["value"].sum()
+        )
+        cash = nav["cash"]
+        assert ((summed + cash - nav[column]).abs() < 1e-6).all()
+    pre = holdings.loc[holdings["event_phase"] == portfolio.PHASE_PRE]
+    assert len(pre) == len(nav) * 4
+    assert (holdings["value"] >= 0.0).all()
+    assert (holdings["units"] >= 0.0).all()
+
+
+def test_each_boundary_conserves_cash_and_holdings(worked_ledger):
+    for row in worked_ledger.cost_events.itertuples(index=False):
+        limit = portfolio.tolerance(row.pre_nav)
+        assert abs(row.pre_nav - row.fee - row.post_nav) <= limit
+        assert abs(row.root_residual) <= limit
+        assert abs(row.cash_residual) <= limit
+        assert row.fee == pytest.approx(row.cost_rate * row.traded_notional, rel=1e-12)
+        assert row.traded_notional_ratio == pytest.approx(
+            row.traded_notional / row.pre_nav, rel=1e-12
+        )
+        assert row.half_turnover_ratio == pytest.approx(0.5 * row.traded_notional_ratio, rel=EXACT)
+        if row.event_type != portfolio.EVENT_LIQUIDATION:
+            assert abs(row.cash_after) <= limit
+    assert worked_ledger.max_root_residual <= portfolio.tolerance(V0)
+    assert worked_ledger.max_cash_residual <= portfolio.tolerance(V0)
+
+
+def test_the_trade_ledger_covers_every_holding_and_target(worked_ledger):
+    for boundary, block in worked_ledger.trades.groupby("boundary"):
+        assert len(block) == 4
+        event = worked_ledger.cost_events.loc[worked_ledger.cost_events["boundary"] == boundary]
+        traded = float(block["signed_trade"].abs().sum())
+        assert traded == pytest.approx(float(event["traded_notional"].iloc[0]), rel=1e-12)
+        assert (block["pre_value"] + block["signed_trade"] - block["post_value"]).abs().max() < 1e-9
+        if event["event_type"].iloc[0] == portfolio.EVENT_LIQUIDATION:
+            assert (block["target_weight"] == 0.0).all()
+            assert (block["post_value"] == 0.0).all()
+        else:
+            assert float(block["target_weight"].sum()) == pytest.approx(1.0, abs=1e-9)
+
+
+def test_intervals_reconcile_on_a_changing_return_path(worked_ledger):
+    assert len(worked_ledger.interval_returns) == 3
+    assert worked_ledger.compounded_interval_return == pytest.approx(
+        worked_ledger.wealth_return, rel=1e-12
+    )
+    assert abs(worked_ledger.interval_reconciliation_residual) <= portfolio.tolerance(1.0)
+    assert worked_ledger.interval_returns["start_nav"].gt(0).all()
+    assert worked_ledger.interval_returns["rf_return"].isna().all()
+
+
+# --- cost scenarios -------------------------------------------------------
+
+
+def test_each_cost_scenario_funds_its_own_trades(portfolio_calendar, first_sessions):
+    """Net wealth is not the gross curve minus a constant drag."""
+    sessions = list(data.session_index(portfolio_calendar))
+    close_fn = path_close({"XLB": [100.0 * 1.003**position for position in range(len(sessions))]})
+    schedule = {"2010-01": THIRDS, "2010-02": {"XLB": 0.5, "XLI": 0.5}, "2010-03": THIRDS}
+    runs = {
+        rate: ledger_for(
+            portfolio_calendar,
+            close_fn=close_fn,
+            schedule=schedule,
+            liquidation=first_sessions["2010-04"],
+            cost_rate=rate,
+        )
+        for rate in portfolio.COST_SCENARIOS
+    }
+
+    gross = runs[0.0]
+    assert gross.total_fees == 0.0
+    wealth = [runs[rate].final_cash for rate in portfolio.COST_SCENARIOS]
+    assert wealth == sorted(wealth, reverse=True)
+    for rate in portfolio.COST_SCENARIOS[1:]:
+        net = runs[rate]
+        shortfall = gross.final_cash - net.final_cash
+        # Fees paid explain most of the shortfall, never all of it: the money paid out
+        # also stops earning. A constant subtraction would make these equal.
+        assert shortfall > net.total_fees
+        assert net.total_fees > 0.0
+        # The funded holdings themselves differ, scenario by scenario.
+        assert net.holdings["value"].sum() != gross.holdings["value"].sum()
+
+
+@pytest.mark.parametrize("scale", [0.5, 2.5, 1_000.0])
+def test_the_ledger_is_scale_invariant(portfolio_calendar, first_sessions, scale):
+    sessions = list(data.session_index(portfolio_calendar))
+    arguments = {
+        "close_fn": path_close({"XLB": [100.0 + position for position in range(len(sessions))]}),
+        "schedule": {"2010-01": THIRDS, "2010-02": {"XLE": 0.4, "XLI": 0.6}},
+        "liquidation": first_sessions["2010-03"],
+    }
+    base = ledger_for(portfolio_calendar, **arguments)
+    scaled = ledger_for(portfolio_calendar, initial_cash=V0 * scale, **arguments)
+
+    assert scaled.final_cash == pytest.approx(base.final_cash * scale, rel=1e-12)
+    assert scaled.wealth_return == pytest.approx(base.wealth_return, rel=1e-12)
+    assert scaled.total_fees == pytest.approx(base.total_fees * scale, rel=1e-12)
+    assert scaled.cost_events["traded_notional_ratio"].tolist() == pytest.approx(
+        base.cost_events["traded_notional_ratio"].tolist(), rel=1e-12
+    )
+
+
+# --- genericity for STR-008 -----------------------------------------------
+
+
+def test_a_single_boundary_represents_buy_and_hold(portfolio_calendar, first_sessions):
+    """One entry, daily marking, one terminal sale: no monthly trades at all."""
+    sessions = list(data.session_index(portfolio_calendar))
+    levels = [100.0 * 1.002**position for position in range(len(sessions))]
+    ledger = ledger_for(
+        portfolio_calendar,
+        close_fn=path_close({"XLB": levels}),
+        schedule={"2010-01": {"XLB": 1.0}},
+        liquidation=first_sessions["2010-04"],
+        strategy_id="buy_and_hold",
+    )
+    assert list(ledger.cost_events["event_type"]) == [
+        portfolio.EVENT_ENTRY,
+        portfolio.EVENT_LIQUIDATION,
+    ]
+    assert len(ledger.interval_returns) == 1
+    assert bool(ledger.interval_returns.iloc[0]["terminal"])
+    entry_index = sessions.index(first_sessions["2010-01"])
+    exit_index = sessions.index(first_sessions["2010-04"])
+    growth = levels[exit_index] / levels[entry_index]
+    assert ledger.final_cash == pytest.approx(ENTRY_NAV * growth * (1 - C), rel=1e-12)
+    assert set(ledger.daily_nav["event_type"]) == {
+        portfolio.EVENT_ENTRY,
+        portfolio.EVENT_MARK,
+        portfolio.EVENT_LIQUIDATION,
+    }
+
+
+def test_nonuniform_and_nine_asset_targets_are_supported(portfolio_calendar, first_sessions):
+    ninths = dict.fromkeys(data.UNIVERSE, 1 / 9)
+    ledger = ledger_for(
+        portfolio_calendar,
+        close_fn=flat_close(),
+        schedule={"2010-01": ninths, "2010-02": {"XLB": 0.7, "XLY": 0.3}},
+        liquidation=first_sessions["2010-03"],
+        tickers=data.UNIVERSE,
+        strategy_id="equal_weight",
+    )
+    entry = event_rows(ledger, portfolio.EVENT_ENTRY).iloc[0]
+    assert entry["post_nav"] == pytest.approx(ENTRY_NAV, rel=1e-9)
+    post = ledger.holdings.loc[
+        (ledger.holdings["session_date"] == entry["boundary"])
+        & (ledger.holdings["event_phase"] == portfolio.PHASE_POST)
+    ]
+    assert len(post) == 9
+    assert post["value"].tolist() == pytest.approx([ENTRY_NAV / 9] * 9, rel=1e-9)
+
+
+def test_the_risk_free_column_is_filled_only_when_supplied(portfolio_calendar, first_sessions):
+    """RF compounds over entry < session <= exit, and is unavailable when absent."""
+    sessions = data.session_index(portfolio_calendar)
+    rf = pd.DataFrame(
+        {
+            "session_date": pd.DatetimeIndex(sessions).astype(data.SESSION_DATE_DTYPE),
+            "rf_return": np.full(len(sessions), 0.0001),
+        }
+    )
+    arguments = {
+        "close_fn": flat_close(),
+        "schedule": {"2010-01": THIRDS, "2010-02": THIRDS},
+        "liquidation": first_sessions["2010-03"],
+    }
+    without = ledger_for(portfolio_calendar, **arguments)
+    assert without.interval_returns["rf_return"].isna().all()
+
+    with_rf = ledger_for(portfolio_calendar, risk_free=rf, **arguments)
+    first = with_rf.interval_returns.iloc[0]
+    held = [
+        session for session in sessions if first["entry_session"] < session <= first["exit_session"]
+    ]
+    assert float(first["rf_return"]) == pytest.approx(1.0001 ** len(held) - 1.0, rel=1e-12)
+    assert len(held) > 0
+
+    # A rate missing from inside an interval is an error, not a substituted zero.
+    gap = rf.loc[rf["session_date"] != pd.Timestamp("2010-01-15")]
+    with pytest.raises(data.DataContractError) as excinfo:
+        ledger_for(portfolio_calendar, risk_free=gap, **arguments)
+    assert excinfo.value.rules == {"daily_rf.missing_session"}
+    assert "2010-01-15" in str(excinfo.value)
+
+
+def test_a_percentage_risk_free_column_is_rejected(portfolio_calendar, first_sessions):
+    sessions = data.session_index(portfolio_calendar)
+    rf = pd.DataFrame(
+        {
+            "session_date": pd.DatetimeIndex(sessions).astype(data.SESSION_DATE_DTYPE),
+            "rf_return": np.full(len(sessions), -99.99),
+        }
+    )
+    with pytest.raises(data.DataContractError) as excinfo:
+        ledger_for(
+            portfolio_calendar,
+            close_fn=flat_close(),
+            schedule={"2010-01": THIRDS},
+            liquidation=first_sessions["2010-02"],
+            risk_free=rf,
+        )
+    assert excinfo.value.rules == {"daily_rf.invalid_rf_return"}
+
+
+def test_weight_drift_is_preserved_until_the_next_scheduled_rebalance(
+    portfolio_calendar, first_sessions
+):
+    """Non-boundary sessions only mark: no target reset and no fee."""
+    sessions = list(data.session_index(portfolio_calendar))
+    ledger = ledger_for(
+        portfolio_calendar,
+        close_fn=path_close({"XLB": [100.0 * 1.01**position for position in range(len(sessions))]}),
+        schedule={"2010-01": THIRDS, "2010-02": THIRDS},
+        liquidation=first_sessions["2010-03"],
+    )
+    entry = first_sessions["2010-01"]
+    rebalance = first_sessions["2010-02"]
+    between = [session for session in sessions if entry < session < rebalance]
+    assert len(between) > 5
+
+    marks = ledger.daily_nav.loc[ledger.daily_nav["session_date"].isin(between)]
+    assert (marks["event_type"] == portfolio.EVENT_MARK).all()
+    assert (marks["fee"] == 0.0).all()
+    assert (marks["marked_nav"] == marks["post_event_nav"]).all()
+    assert not ledger.trades["boundary"].isin(between).any()
+
+    # XLB rises while the others are flat, so its weight drifts upward every day and
+    # is never pushed back to a third until the February boundary.
+    held = ledger.holdings
+    drifting = held.loc[
+        (held["ticker"] == "XLB")
+        & (held["event_phase"] == portfolio.PHASE_POST)
+        & (held["session_date"].isin(between))
+    ].sort_values("session_date")
+    weights = drifting["weight"].to_numpy()
+    assert (np.diff(weights) > 0).all()
+    assert weights[-1] > 1 / 3
+    reset = held.loc[
+        (held["ticker"] == "XLB")
+        & (held["event_phase"] == portfolio.PHASE_POST)
+        & (held["session_date"] == rebalance)
+    ]
+    assert float(reset["weight"].iloc[0]) == pytest.approx(1 / 3, rel=1e-9)
+
+
+def test_dividend_and_split_columns_never_credit_the_ledger(portfolio_calendar, first_sessions):
+    """The adjusted-close proxy already reflects distributions; cash is not added."""
+    prices = synthetic_prices(
+        portfolio_calendar, tickers=("XLB", "XLE", "XLF"), close_fn=flat_close()
+    )
+    with_actions = prices.copy()
+    with_actions["dividend"] = 5.0
+    with_actions["split_ratio"] = 2.0
+
+    arguments = {
+        "calendar": portfolio_calendar,
+        "boundaries": monthly_boundaries(portfolio_calendar, {"2010-01": THIRDS}),
+        "liquidation_session": first_sessions["2010-03"],
+        "cost_rate": C,
+        "strategy_id": "fixture",
+    }
+    plain = portfolio.run_ledger(prices, **arguments)
+    credited = portfolio.run_ledger(with_actions, **arguments)
+
+    assert credited.final_cash == plain.final_cash
+    assert credited.final_cash == pytest.approx(ROUND_TRIP_CASH, rel=EXACT)
+    pd.testing.assert_frame_equal(credited.daily_nav, plain.daily_nav)
+
+
+def test_the_run_window_starts_at_the_first_boundary(portfolio_calendar, first_sessions):
+    """Sessions before the first entry are not marked: the portfolio did not exist."""
+    ledger = ledger_for(
+        portfolio_calendar,
+        close_fn=flat_close(),
+        schedule={"2010-02": THIRDS},
+        liquidation=first_sessions["2010-04"],
+    )
+    assert ledger.daily_nav["session_date"].min() == first_sessions["2010-02"]
+    assert ledger.daily_nav["session_date"].max() == first_sessions["2010-04"]
+    assert not (ledger.daily_nav["session_date"] < first_sessions["2010-02"]).any()
+    assert ledger.daily_nav.iloc[0]["marked_nav"] == pytest.approx(V0, rel=EXACT)

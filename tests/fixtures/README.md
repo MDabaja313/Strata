@@ -147,3 +147,25 @@ tested both as present-but-immature and as unresolved. The counts the tests asse
 119 months and 1,071 observations at the January 2010 cutoff, 120 and 1,080 at the
 February 2010 cutoff — are hand-derived from the month arithmetic in
 `docs/research_protocol.md`, not recomputed from the splitter.
+
+## STR-007 portfolio paths
+
+`flat_close` and `path_close` in `tests/conftest.py` build the price paths the
+accounting fixtures need. `flat_close` never moves, so every wealth change in a run
+is a fee and nothing else — which is what makes the flat-price round trip and the
+fee-driven drawdown exactly checkable. `path_close` reads an explicit per-ticker level
+sequence by session position, so a test states the prices outright and the return
+between two sessions is the ratio of two numbers written in the test; a ticker with no
+stated path stays flat. Neither builder computes a return, so no expected wealth is
+derived from the engine under test.
+
+`monthly_boundaries` turns a `{"YYYY-MM": weights}` schedule into
+`portfolio.Boundary` records executing at each month's first session, which is the
+shape STR-008 will produce from its targets table.
+
+The expected values in `tests/unit/test_portfolio.py` come from the closed forms in
+`docs/portfolio_accounting.md`, restated at the top of that file: the entry NAV
+`100000 / 1.001`, the drift fee `c * (50000 - 100000/3) / (1 - c/3)`, the replacement
+NAV `V (1 - c) / (1 + c)`, the round-trip return `(1 - c) / (1 + c) - 1`, and the
+boundary return `1.10 * (0.999 / 1.001) - 1`. Each assertion checks the unrounded
+analytic value and also the six-decimal figure the contract prints.

@@ -16,7 +16,7 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-from strata import data, features
+from strata import data, features, portfolio
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -455,3 +455,67 @@ def eligibility_tables(eligibility_calendar) -> tuple[pd.DataFrame, pd.DataFrame
             ELIGIBILITY_FIRST_ENTRY_MONTH, ELIGIBILITY_LAST_LABEL_MONTH
         ),
     )
+
+
+# ---------------------------------------------------------------------------
+# STR-007 portfolio builders
+# ---------------------------------------------------------------------------
+
+# Long enough for monthly January-April 2010 boundaries with a terminal exit.
+PORTFOLIO_CALENDAR_START = "2009-12-01"
+PORTFOLIO_CALENDAR_END = "2010-05-31"
+
+
+def flat_close(level: float = 100.0) -> Callable[..., float]:
+    """A price that never moves, so every wealth change comes from fees alone."""
+
+    def close(ticker: str, session: pd.Timestamp, index: int) -> float:
+        return level
+
+    return close
+
+
+def path_close(
+    paths: Mapping[str, Sequence[float]], *, default: float = 100.0
+) -> Callable[..., float]:
+    """A price read from an explicit per-ticker level sequence, by session position.
+
+    Stating the levels outright keeps a test's expected wealth hand-derivable: the
+    return between two sessions is the ratio of two numbers written in the test.
+    A ticker without a stated path stays at ``default``.
+    """
+
+    def close(ticker: str, session: pd.Timestamp, index: int) -> float:
+        levels = paths.get(ticker)
+        if levels is None:
+            return default
+        return float(levels[min(index, len(levels) - 1)])
+
+    return close
+
+
+def monthly_boundaries(
+    calendar: pd.DataFrame, schedule: Mapping[str, Mapping[str, float]]
+) -> list[portfolio.Boundary]:
+    """Build boundaries that execute each month's targets at its first session.
+
+    ``schedule`` maps a ``YYYY-MM`` entry month to its target weights, which is the
+    shape STR-008 will produce from its targets table.
+    """
+    built: list[portfolio.Boundary] = []
+    for month, weights in schedule.items():
+        year, number = (int(part) for part in month.split("-"))
+        built.append(
+            portfolio.Boundary(
+                entry_month=pd.Timestamp(year=year, month=number, day=1),
+                session_date=data.first_session_of_month(calendar, year, number),
+                weights=dict(weights),
+            )
+        )
+    return built
+
+
+@pytest.fixture(scope="session")
+def portfolio_calendar() -> pd.DataFrame:
+    """A pinned calendar covering the portfolio fixtures' execution boundaries."""
+    return data.build_session_calendar(PORTFOLIO_CALENDAR_START, PORTFOLIO_CALENDAR_END)

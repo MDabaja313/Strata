@@ -6,9 +6,9 @@ The MVP is an offline Python research pipeline for nine established US sector ET
 
 ## Status
 
-STR-000 received conditional design approval. STR-001 through STR-005 passed review and are merged into `main`. STR-006 is implemented on a dedicated feature branch under explicit owner authorization and awaits Codex's independent review and owner-approved merge.
+STR-000 received conditional design approval. STR-001 through STR-006 passed review and are merged into `main`. STR-007 is implemented on a dedicated feature branch under explicit owner authorization and awaits Codex's independent review and owner-approved merge.
 
-STR-005 added the six backward-looking features and the separate execution-aligned labels. STR-006 adds chronological monthly groups and strict label eligibility. No model, portfolio, backtest, or metric logic is implemented, and no final holdout performance has been evaluated.
+STR-005 added the six backward-looking features and the separate execution-aligned labels, and STR-006 added chronological monthly groups and strict label eligibility. STR-007 adds the exact self-financing portfolio accounting engine. No model, ranking, strategy, backtest, or metric logic is implemented, and no final holdout performance has been evaluated.
 
 ## Design and workflow
 
@@ -26,6 +26,7 @@ STR-005 added the six backward-looking features and the separate execution-align
 - [STR-004: explicit acquisition and frozen snapshots ticket](docs/tickets/STR-004.md)
 - [STR-005: six factors and execution-aligned labels ticket](docs/tickets/STR-005.md)
 - [STR-006: chronological groups and label eligibility ticket](docs/tickets/STR-006.md)
+- [STR-007: exact self-financing portfolio engine ticket](docs/tickets/STR-007.md)
 
 [AGENTS.md](AGENTS.md) defines shared authority and engineering rules. [CLAUDE.md](CLAUDE.md) defines the application implementer's workflow. Codex owns architecture documentation and independent implementation review; Claude Code owns STR-002 onward application implementation. The owner approves scope, research decisions, and merges.
 
@@ -140,6 +141,63 @@ Legitimate ineligibility and invalid data are deliberately different outcomes. A
 `development_entry_months()` enumerates the protocol's 96 development entry cohorts, January 2010 through December 2017, and `REPORTING_BLOCKS` holds the four consecutive reporting blocks -- 2010-2011, 2012-2013, 2014-2015, 2016-2017 -- which tile that period exactly. They are chronological reporting blocks, never shuffled cross-validation folds, and no boundary is chosen from an outcome. `reporting_block(entry_month)` maps a month to its block and `require_development_entry_month` refuses a month outside the period, naming a reserved final-holdout month as reserved.
 
 This module computes eligibility and returns inputs. It evaluates no model, no portfolio, and no performance, so it cannot report a holdout outcome; the reserved 2018-2025 cohorts remain unevaluated.
+
+## Self-financing portfolio accounting
+
+[src/strata/portfolio.py](src/strata/portfolio.py) implements [docs/portfolio_accounting.md](docs/portfolio_accounting.md) as written: the `portfolio.py` module contract of marking holdings to daily adjusted closes, solving post-cost target weights, funding every fee from inside the portfolio, and keeping a reconciliable ledger. It fits no model, ranks no score, chooses no target, and computes no performance metric.
+
+### The exact rebalance equation
+
+Targets are fractions of the **post-cost** NAV, so the fee and the trades that pay it are solved together:
+
+```
+V_plus + c * sum_i |w_i * V_plus - v_i| = V_minus
+```
+
+`solve_rebalance(pre_values, target_weights, cash=..., cost_rate=...)` returns a `RebalanceSolution` with the post-cost NAV, the signed dollar trade per ticker (`w_i * V_plus - v_i`), the actual traded notional `D = sum |trade_i|`, the fee `c * D`, and both the root and cash residuals. Buying `V_minus` of targets and deducting the fee afterwards is invalid and is not what happens.
+
+The left side is piecewise linear in `V_plus`, bending only where an asset switches between being bought and being sold, at `V = v_i / w_i`. The solver enumerates those breakpoints, finds the bracketing segment, and solves it in closed form: the root is **exact**, not iterated to a tolerance, and deterministic — no optimizer, no starting guess, no search order. Zero cost collapses the equation to `V_plus = V_minus`, and a portfolio already at its targets solves to zero trades and zero fees.
+
+Targets are always compared against **drifted current holdings**, never against the previous target vector, so unchanged target percentages still require trades after prices move. `solve_liquidation` is a separate sell-to-cash event rather than a fully invested solve: `x_i = -v_i`, `B_plus = B + (1 - c) * sum v_i`, no second fee on the resulting cash, and no replacement portfolio.
+
+### Event order
+
+`run_ledger(prices, calendar=..., boundaries=..., liquidation_session=..., cost_rate=..., initial_cash=..., strategy_id=...)` walks every pinned-calendar session from the first boundary through the terminal exit. On each session:
+
+1. every existing holding is marked to that session's adjusted close, so **the execution day's return belongs to the old holdings**;
+2. a boundary session then records its pre-trade state, solves, debits the fee, and sets the targets — newly bought holdings start earning only after that close;
+3. other sessions only mark: no target reset, no fee, and weight drift is preserved until the next scheduled boundary;
+4. the terminal session marks, sells everything to cash, and opens nothing.
+
+A `Boundary(entry_month, session_date, weights)` is the engine's only schedule input, so a caller with no monthly trading — a buy-and-hold benchmark — supplies exactly one boundary. An execution session must be a real calendar session; a missing session or price is an error, never forward-filled, and the adjusted-close proxy is never also credited with dividend cash.
+
+### Ledger outputs
+
+`Ledger` carries the five tables [docs/data_dictionary.md](docs/data_dictionary.md) describes:
+
+| Table | Key | What it records |
+|---|---|---|
+| `daily_nav` | strategy_id, cost_rate, session_date | one row per session: `event_type`, marked pre-trade NAV, post-event NAV, cash, risky value, and that session's fee. The first row's `marked_nav` is the pre-trade cash anchor |
+| `holdings` | + event_phase, ticker | both phases of every session: adjusted close, fractional units, value and weight |
+| `trades` | strategy_id, cost_rate, boundary, ticker | every holding and target at a boundary: `pre_value`, `target_weight`, `signed_trade`, `post_value` |
+| `cost_events` | strategy_id, cost_rate, boundary | per boundary: event type, pre/post NAV, cash before and after, traded notional, `traded_notional_ratio`, `half_turnover_ratio`, fee, and the root and cash residuals |
+| `interval_returns` | strategy_id, cost_rate, entry_month | per cohort: entry/exit sessions and close instants, start and end NAV, net return, risk-free holding return, and the terminal flag |
+
+Keeping the marked and post-event NAV side by side at one timestamp is what lets a later drawdown calculation see a fee, and what stops a fee being charged into two adjacent intervals. `traded_notional_ratio` is the full two-sided `D / V_minus`; half-turnover is a separate, explicitly named field, and the two are never both called turnover.
+
+Nothing is rounded: holdings stay fractional and no internal value is rounded to cents or shares. `tolerance(scale)` is the contract's `1e-12 * max(scale, 1)`, and every boundary is checked against it for root residual, cash conservation, nonnegative holdings and NAV conservation before the ledger is returned.
+
+### Interval attribution
+
+`start_nav` is the NAV immediately before that cohort's entry or rebalance; `end_nav` is the NAV at its exit **before** the next cohort's fee, or the cash realized after terminal liquidation for the last one. Because one cohort's exit NAV is the next one's start NAV, the reported returns telescope: `Ledger.compounded_interval_return` equals `Ledger.wealth_return` (`final_cash / initial_cash - 1`), and `interval_reconciliation_residual` reports the gap, which `run_ledger` has already enforced to be within tolerance. Each internal boundary fee therefore belongs to the new cohort and is counted exactly once.
+
+`risk_free` is optional. Given a `daily_rf` table, each interval's risk-free holding return compounds over `entry < session <= exit`; without one the column is left unavailable rather than assumed to be zero. Sharpe, CAGR, drawdown and the other metrics are STR-012's, not this module's.
+
+### Cost scenarios
+
+`COST_SCENARIOS` is the protocol's `(0, 5, 10, 25)` bps, with 10 bps primary. Each rate runs its own independently funded ledger over the same boundaries and targets, because costs change the funded holdings: a net result is never the gross equity curve minus a constant drag, and the shortfall against the gross run is strictly larger than the fees paid, since the money paid out also stops earning. `Ledger.total_fees` reports dollars actually paid, which is deliberately not the same thing as the wealth difference.
+
+This module evaluates no strategy and reads no holdout outcome. Ranking, momentum, equal-weight and SPY orchestration are STR-008's; the reserved 2018-2025 cohorts remain unevaluated.
 
 ## Explicit data acquisition
 
