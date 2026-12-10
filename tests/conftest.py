@@ -611,3 +611,17 @@ def development_calendar() -> pd.DataFrame:
 def continuity_calendar() -> pd.DataFrame:
     """A pinned calendar spanning the development/holdout seam, for continuity fixtures."""
     return data.build_session_calendar(CONTINUITY_CALENDAR_START, CONTINUITY_CALENDAR_END)
+
+
+# A window whose July entry session is both the first session of its month and an
+# early close: July 1-2, 2017 fell on a weekend, so July 3 opened the month and the
+# exchange closed at 13:00. It is how the approved cutoff rule is tested against a
+# real early close rather than an assumed 16:00.
+EARLY_CLOSE_CALENDAR_START = "2017-06-01"
+EARLY_CLOSE_CALENDAR_END = "2017-08-31"
+
+
+@pytest.fixture(scope="session")
+def early_close_calendar() -> pd.DataFrame:
+    """A pinned calendar whose July 2017 entry session is an early close."""
+    return data.build_session_calendar(EARLY_CLOSE_CALENDAR_START, EARLY_CLOSE_CALENDAR_END)

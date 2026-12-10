@@ -1766,6 +1766,13 @@ TARGETS_SORT: tuple[str, ...] = ("strategy_id", "entry_month", "ticker")
 # derivation of them for that entry month.
 DECISION_TIMESTAMP_COLUMNS: tuple[str, ...] = ("feature_asof", "entry_session", "execution_at")
 
+# The approved selection size of each reserved strategy identifier. The protocol fixes
+# momentum at exactly three equally weighted holdings, so a portfolio of a different
+# size is not that strategy under another setting -- it is a different strategy, and it
+# may not be published under the approved name. Ranking a different count is legitimate
+# through the generic :func:`rank_cross_section` under an identifier of its own.
+APPROVED_SELECTION_SIZE: Mapping[str, int] = {STRATEGY_MOMENTUM: TOP_K}
+
 
 def _month_id(month: object) -> str:
     return pd.Timestamp(month).strftime("%Y-%m")
@@ -1884,6 +1891,22 @@ def _check_finite_scores(frame: pd.DataFrame, table: str, column: str) -> None:
         )
 
 
+def _check_reserved_selection(strategy_id: str, selected: int) -> None:
+    """Refuse an off-contract portfolio size published under a reserved identifier."""
+    approved = APPROVED_SELECTION_SIZE.get(strategy_id)
+    if approved is not None and selected != approved:
+        _raise(
+            "ranking",
+            "reserved_strategy_selection_size",
+            (
+                f"'{strategy_id}' is a reserved strategy identifier whose approved "
+                f"selection size is {approved}; a portfolio of {selected} holdings is a "
+                "different strategy and must not be published under that name"
+            ),
+            (strategy_id,),
+        )
+
+
 def validate_signal_timing(feature_table: pd.DataFrame, *, calendar: pd.DataFrame) -> None:
     """Require each decision's recorded timestamps to be the calendar's own.
 
@@ -1919,28 +1942,58 @@ def validate_signal_timing(feature_table: pd.DataFrame, *, calendar: pd.DataFram
         )
 
 
-def momentum_scores(feature_table: pd.DataFrame) -> pd.DataFrame:
-    """Read STR-005's ``mom_12_skip1`` column as a ranking score table.
+def momentum_scores(
+    feature_table: pd.DataFrame,
+    *,
+    calendar: pd.DataFrame,
+    entry_months: Sequence[object] | None = None,
+) -> pd.DataFrame:
+    """Read STR-005's ``mom_12_skip1`` column as a validated ranking score table.
+
+    This is the one validated path into the momentum strategy: both
+    :func:`momentum_targets` and :func:`momentum_plan` go through it, so their rules
+    cannot diverge. ``calendar`` is required, and there is no weaker timing check to
+    fall back on in its absence: each decision's cutoff must be the pinned calendar's
+    own 18:00 America/New_York instant on the last exchange session of the preceding
+    month, and its execution the actual close of the first session of the entry month,
+    early closes and holidays included.
+
+    ``entry_months`` names the cohorts a run requests. They are selected **first** and
+    validated afterwards, so a defect in a month the run does not use can neither fail
+    it nor change its result; a requested month absent from the table is a separate,
+    explicit error, so nothing is silently skipped. ``None`` requests every month the
+    table carries, and each is then validated just as strictly.
 
     The score *is* the feature, recomputed by nothing here. The frame is rejected if it
     carries any future-dependent column -- a label, a forward return, or an exit
     timestamp -- so a ranking decision cannot depend on information the cutoff had not
-    produced; if any month is incomplete, holds an unknown or duplicated ticker,
-    includes the benchmark, or carries a nonfinite score; or if a month's signal does
-    not precede its own execution.
+    produced; if any requested month is incomplete, holds an unknown or duplicated
+    ticker, includes the benchmark, or carries a nonfinite score; or if a month's
+    signal does not precede its own execution.
     """
-    _require_columns(
-        feature_table,
-        "targets",
-        ("ticker", "entry_month", "feature_asof", "execution_at", MOMENTUM_SCORE_COLUMN),
-    )
+    columns = ["ticker", "entry_month", MOMENTUM_SCORE_COLUMN, *DECISION_TIMESTAMP_COLUMNS]
+    _require_columns(feature_table, "targets", columns)
     features.assert_no_future_columns(feature_table, context="momentum ranking scores")
 
-    frame = feature_table[
-        ["ticker", "entry_month", "feature_asof", "execution_at", MOMENTUM_SCORE_COLUMN]
-    ].copy()
+    frame = feature_table[columns].copy()
     frame["entry_month"] = [features.month_label(value) for value in frame["entry_month"]]
     frame["ticker"] = frame["ticker"].astype(object)
+
+    if entry_months is not None:
+        requested = entry_month_sequence(entry_months)
+        absent = tuple(
+            _month_id(month) for month in requested if month not in set(frame["entry_month"])
+        )
+        if absent:
+            _raise(
+                "targets",
+                "missing_entry_month",
+                "the features table has no cohort for an entry month the run requires",
+                absent[:8],
+            )
+        chosen = set(requested)
+        frame = frame.loc[[month in chosen for month in frame["entry_month"]]]
+
     _check_cohorts(frame, "targets")
     _check_finite_scores(frame, "targets", MOMENTUM_SCORE_COLUMN)
 
@@ -1964,6 +2017,7 @@ def momentum_scores(feature_table: pd.DataFrame) -> pd.DataFrame:
             ),
             tuple(late),
         )
+    validate_signal_timing(frame, calendar=calendar)
 
     scores = frame.rename(columns={MOMENTUM_SCORE_COLUMN: "score"})
     return _typed_scores(scores.to_dict("records"))
@@ -1981,6 +2035,9 @@ def rank_cross_section(
     This is the shared ranking rule the protocol gives momentum and, later, Ridge --
     the same top-three allocation applied to whichever score table is supplied. It
     knows nothing of fees, NAV, or holdings.
+
+    ``top_k`` stays configurable here for a future legitimate use, but a reserved
+    strategy identifier pins it: see :data:`APPROVED_SELECTION_SIZE`.
     """
     _require_columns(scores, "ranking", SCORES_COLUMNS)
     if not str(strategy_id).strip():
@@ -1991,6 +2048,7 @@ def rank_cross_section(
             "top_k_range",
             f"top_k must be between 1 and {len(data.UNIVERSE)}; it is {top_k!r}",
         )
+    _check_reserved_selection(str(strategy_id), int(top_k))
 
     frame = scores[list(SCORES_COLUMNS)].copy()
     frame["entry_month"] = [features.month_label(value) for value in frame["entry_month"]]
@@ -2013,14 +2071,20 @@ def targets_from_ranking(ranking: pd.DataFrame) -> pd.DataFrame:
     Every candidate keeps a row, including the ones holding nothing, so a reader can
     see what was *not* bought as well as what was. The weights of a month sum to one
     within :data:`WEIGHT_SUM_TOLERANCE`; they are never normalized to make that true.
+
+    This is the only route from a ranking to publishable weights, so it is also where a
+    reserved strategy identifier's approved selection size is enforced a second time:
+    a hand-edited ``selected`` column cannot publish a differently sized portfolio
+    under an approved name either.
     """
     _require_columns(ranking, "targets", (*RANKING_KEY, "selected"))
     frame = ranking[[*RANKING_KEY, "selected"]].copy()
     frame["entry_month"] = [features.month_label(value) for value in frame["entry_month"]]
     frame["ticker"] = frame["ticker"].astype(object)
+    frame["strategy_id"] = frame["strategy_id"].astype(object)
     _check_cohorts(frame, "targets")
 
-    counts = frame.groupby("entry_month", sort=True)["selected"].sum()
+    counts = frame.groupby(["strategy_id", "entry_month"], sort=True)["selected"].sum()
     sizes = sorted({int(count) for count in counts})
     if len(sizes) != 1 or sizes[0] < 1:
         _raise(
@@ -2031,15 +2095,33 @@ def targets_from_ranking(ranking: pd.DataFrame) -> pd.DataFrame:
                 f"holding a different count is an error. Counts seen: {sizes}"
             ),
         )
+    for name in sorted({str(value) for value in frame["strategy_id"]}):
+        _check_reserved_selection(name, sizes[0])
     weight = 1.0 / sizes[0]
     frame["weight"] = [weight if bool(flag) else 0.0 for flag in frame["selected"]]
     return _typed_targets(frame.to_dict("records"))
 
 
-def momentum_targets(feature_table: pd.DataFrame, *, top_k: int = TOP_K) -> pd.DataFrame:
-    """``mom_12_skip1`` scores, ranked, as the momentum strategy's target table."""
+def momentum_targets(
+    feature_table: pd.DataFrame,
+    *,
+    calendar: pd.DataFrame,
+    entry_months: Sequence[object] | None = None,
+) -> pd.DataFrame:
+    """``mom_12_skip1`` scores, ranked, as the approved momentum target table.
+
+    Always the approved strategy: nine candidates ranked, exactly three held at one
+    third each, exact ties by ascending ticker, published as ``momentum_top3``. There
+    is deliberately no selection-size argument -- a differently sized portfolio is a
+    different strategy and may not carry that identifier.
+
+    Validation is :func:`momentum_scores`', including the pinned-calendar cutoff, so
+    this and :func:`momentum_plan` cannot diverge.
+    """
     ranking = rank_cross_section(
-        momentum_scores(feature_table), strategy_id=STRATEGY_MOMENTUM, top_k=top_k
+        momentum_scores(feature_table, calendar=calendar, entry_months=entry_months),
+        strategy_id=STRATEGY_MOMENTUM,
+        top_k=TOP_K,
     )
     return targets_from_ranking(ranking)
 
@@ -2188,33 +2270,19 @@ def momentum_plan(
     *,
     calendar: pd.DataFrame,
     entry_months: Sequence[object],
-    top_k: int = TOP_K,
 ) -> BaselinePlan:
-    """Plan momentum top-three over an explicit list of entry months.
+    """Plan the approved momentum top-three over an explicit list of entry months.
 
     The features table must carry the calendar's own cutoff, entry session, and
-    execution instant for each of those months, and must not carry a label or any other
-    future-dependent column. Months outside ``entry_months`` are ignored; a month
-    missing from the table is an error.
+    execution instant for each requested month, and must not carry a label or any other
+    future-dependent column. Only the requested cohorts are read and validated: a month
+    the run does not use cannot fail it or change its targets, while a requested month
+    missing from the table is an explicit error. There is no selection-size argument,
+    for the reason given in :func:`momentum_targets`.
     """
     months = entry_month_sequence(entry_months)
-    scores = momentum_scores(feature_table)
-    chosen = set(months)
-    window = feature_table.loc[
-        [features.month_label(value) in chosen for value in feature_table["entry_month"]]
-    ]
-    absent = tuple(_month_id(month) for month in months if month not in set(scores["entry_month"]))
-    if absent:
-        _raise(
-            "targets",
-            "missing_entry_month",
-            "the features table has no cohort for an entry month the run requires",
-            absent[:8],
-        )
-    validate_signal_timing(window, calendar=calendar)
-
-    scores = scores.loc[[month in chosen for month in scores["entry_month"]]]
-    ranking = rank_cross_section(scores, strategy_id=STRATEGY_MOMENTUM, top_k=top_k)
+    scores = momentum_scores(feature_table, calendar=calendar, entry_months=months)
+    ranking = rank_cross_section(scores, strategy_id=STRATEGY_MOMENTUM, top_k=TOP_K)
     targets = targets_from_ranking(ranking)
     return BaselinePlan(
         strategy_id=STRATEGY_MOMENTUM,

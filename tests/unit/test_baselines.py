@@ -172,9 +172,11 @@ def selected_tickers(targets: pd.DataFrame, month: str) -> list[str]:
 # =========================================================================
 
 
-def test_a_known_score_vector_selects_exactly_the_expected_three(momentum_features):
+def test_a_known_score_vector_selects_exactly_the_expected_three(
+    momentum_features, portfolio_calendar
+):
     """The three highest mom_12_skip1 scores are held at one third each."""
-    targets = portfolio.momentum_targets(momentum_features)
+    targets = portfolio.momentum_targets(momentum_features, calendar=portfolio_calendar)
 
     # January's scores descend alphabetically from XLB, so the first three win.
     assert selected_tickers(targets, "2010-01") == ["XLB", "XLE", "XLF"]
@@ -195,9 +197,11 @@ def test_a_known_score_vector_selects_exactly_the_expected_three(momentum_featur
     ]
 
 
-def test_every_month_states_all_nine_candidates_including_the_zero_weights(momentum_features):
+def test_every_month_states_all_nine_candidates_including_the_zero_weights(
+    momentum_features, portfolio_calendar
+):
     """A target table is a full cross-section, not only the holdings."""
-    targets = portfolio.momentum_targets(momentum_features)
+    targets = portfolio.momentum_targets(momentum_features, calendar=portfolio_calendar)
     counts = targets.groupby("entry_month")["ticker"].count()
     assert counts.to_list() == [len(UNIVERSE)] * 4
     for month in counts.index:
@@ -209,7 +213,9 @@ def test_every_month_states_all_nine_candidates_including_the_zero_weights(momen
 def test_exact_ties_are_broken_by_ascending_ticker(portfolio_calendar):
     """With every score equal, the three alphabetically first ETFs are held."""
     tied = momentum_feature_table(portfolio_calendar, {"2010-01": dict.fromkeys(UNIVERSE, 0.05)})
-    assert selected_tickers(portfolio.momentum_targets(tied), "2010-01") == ["XLB", "XLE", "XLF"]
+    assert selected_tickers(
+        portfolio.momentum_targets(tied, calendar=portfolio_calendar), "2010-01"
+    ) == ["XLB", "XLE", "XLF"]
 
 
 def test_a_tie_at_the_selection_boundary_is_broken_by_ascending_ticker(portfolio_calendar):
@@ -220,7 +226,8 @@ def test_a_tie_at_the_selection_boundary_is_broken_by_ascending_ticker(portfolio
         scores[ticker] = 0.20  # a three-way tie for ranks two, three and four
     table = momentum_feature_table(portfolio_calendar, {"2010-01": scores})
     ranking = portfolio.rank_cross_section(
-        portfolio.momentum_scores(table), strategy_id=portfolio.STRATEGY_MOMENTUM
+        portfolio.momentum_scores(table, calendar=portfolio_calendar),
+        strategy_id=portfolio.STRATEGY_MOMENTUM,
     )
     assert ranking["ticker"].to_list()[:4] == ["XLK", "XLE", "XLU", "XLY"]
     assert selected_tickers(portfolio.targets_from_ranking(ranking), "2010-01") == [
@@ -230,9 +237,9 @@ def test_a_tie_at_the_selection_boundary_is_broken_by_ascending_ticker(portfolio
     ]
 
 
-def test_a_score_change_changes_the_holdings(momentum_features):
+def test_a_score_change_changes_the_holdings(momentum_features, portfolio_calendar):
     """Reversing the score order replaces the whole portfolio, by name."""
-    targets = portfolio.momentum_targets(momentum_features)
+    targets = portfolio.momentum_targets(momentum_features, calendar=portfolio_calendar)
     january = set(selected_tickers(targets, "2010-01"))
     february = set(selected_tickers(targets, "2010-02"))
     assert january.isdisjoint(february)
@@ -240,37 +247,39 @@ def test_a_score_change_changes_the_holdings(momentum_features):
     assert selected_tickers(targets, "2010-03") == ["XLB", "XLE", "XLF"]
 
 
-def test_row_order_cannot_change_the_selection(momentum_features):
+def test_row_order_cannot_change_the_selection(momentum_features, portfolio_calendar):
     """The sort key is (-score, ticker) alone, so the input's order is irrelevant."""
     shuffled = momentum_features.sample(frac=1.0, random_state=7).reset_index(drop=True)
     assert not shuffled.equals(momentum_features)
-    expected = portfolio.momentum_targets(momentum_features)
-    pd.testing.assert_frame_equal(portfolio.momentum_targets(shuffled), expected)
+    expected = portfolio.momentum_targets(momentum_features, calendar=portfolio_calendar)
+    pd.testing.assert_frame_equal(
+        portfolio.momentum_targets(shuffled, calendar=portfolio_calendar), expected
+    )
 
 
-def test_a_missing_score_fails_explicitly(momentum_features):
+def test_a_missing_score_fails_explicitly(momentum_features, portfolio_calendar):
     """Eight scores are not a cohort: the month is refused, not ranked short."""
     short = momentum_features.loc[momentum_features["ticker"] != "XLK"]
     with pytest.raises(DataContractError, match="incomplete_cohort"):
-        portfolio.momentum_targets(short)
+        portfolio.momentum_targets(short, calendar=portfolio_calendar)
 
 
-def test_a_duplicate_score_fails_explicitly(momentum_features):
+def test_a_duplicate_score_fails_explicitly(momentum_features, portfolio_calendar):
     """A repeated ticker would weight one ETF twice; it is refused."""
     doubled = pd.concat(
         [momentum_features, momentum_features.loc[momentum_features["ticker"] == "XLK"].head(1)],
         ignore_index=True,
     )
     with pytest.raises(DataContractError, match="incomplete_cohort"):
-        portfolio.momentum_targets(doubled)
+        portfolio.momentum_targets(doubled, calendar=portfolio_calendar)
 
 
-def test_an_unknown_ticker_fails_explicitly(momentum_features):
+def test_an_unknown_ticker_fails_explicitly(momentum_features, portfolio_calendar):
     """The universe is the protocol's exact list; a substitution is refused."""
     substituted = momentum_features.copy()
     substituted.loc[substituted["ticker"] == "XLK", "ticker"] = "XLRE"
     with pytest.raises(DataContractError, match="incomplete_cohort"):
-        portfolio.momentum_targets(substituted)
+        portfolio.momentum_targets(substituted, calendar=portfolio_calendar)
 
 
 def test_spy_is_never_a_ranking_candidate(portfolio_calendar):
@@ -278,19 +287,19 @@ def test_spy_is_never_a_ranking_candidate(portfolio_calendar):
     scores = {**dict.fromkeys(UNIVERSE, 0.01), data.BENCHMARK: 0.99}
     table = momentum_feature_table(portfolio_calendar, {"2010-01": scores})
     with pytest.raises(DataContractError, match="benchmark_is_not_a_candidate"):
-        portfolio.momentum_targets(table)
+        portfolio.momentum_targets(table, calendar=portfolio_calendar)
 
 
-def test_a_nonfinite_score_fails_explicitly(momentum_features):
+def test_a_nonfinite_score_fails_explicitly(momentum_features, portfolio_calendar):
     """A NaN score is an error, never imputed and never ranked."""
     broken = momentum_features.copy()
     broken.loc[broken.index[0], "mom_12_skip1"] = float("nan")
     with pytest.raises(DataContractError, match="nonfinite_mom_12_skip1"):
-        portfolio.momentum_targets(broken)
+        portfolio.momentum_targets(broken, calendar=portfolio_calendar)
     infinite = momentum_features.copy()
     infinite.loc[infinite.index[0], "mom_12_skip1"] = float("inf")
     with pytest.raises(DataContractError, match="nonfinite_mom_12_skip1"):
-        portfolio.momentum_targets(infinite)
+        portfolio.momentum_targets(infinite, calendar=portfolio_calendar)
 
 
 def test_an_incomplete_decision_month_cannot_be_run(momentum_features, portfolio_calendar):
@@ -312,13 +321,13 @@ def test_a_label_or_forward_return_cannot_enter_the_ranking(momentum_features, p
     )
     joined = momentum_features.merge(labels, on=["ticker", "entry_month"], how="left")
     with pytest.raises(DataContractError, match="future_column_leak"):
-        portfolio.momentum_targets(joined)
+        portfolio.momentum_targets(joined, calendar=portfolio_calendar)
 
     for column in features.FUTURE_DEPENDENT_COLUMNS:
         leaked = momentum_features.copy()
         leaked[column] = momentum_features["execution_at"]
         with pytest.raises(DataContractError, match="future_column_leak"):
-            portfolio.momentum_targets(leaked)
+            portfolio.momentum_targets(leaked, calendar=portfolio_calendar)
 
 
 def test_a_cutoff_that_is_not_the_calendars_own_is_refused(momentum_features, portfolio_calendar):
@@ -339,12 +348,12 @@ def test_a_cutoff_that_is_not_the_calendars_own_is_refused(momentum_features, po
         portfolio.momentum_plan(shifted, calendar=portfolio_calendar, entry_months=RUN_MONTHS)
 
 
-def test_a_signal_at_or_after_its_own_execution_is_refused(momentum_features):
+def test_a_signal_at_or_after_its_own_execution_is_refused(momentum_features, portfolio_calendar):
     """A score known only at the trade cannot decide that trade."""
     late = momentum_features.copy()
     late["feature_asof"] = late["execution_at"]
     with pytest.raises(DataContractError, match="signal_after_execution"):
-        portfolio.momentum_scores(late)
+        portfolio.momentum_scores(late, calendar=portfolio_calendar)
 
 
 def test_the_approved_cutoff_is_the_calendars_own_instant(portfolio_calendar):
@@ -356,7 +365,7 @@ def test_the_approved_cutoff_is_the_calendars_own_instant(portfolio_calendar):
     assert timing.execution_at == pd.Timestamp("2010-01-04 16:00", tz="America/New_York")
 
 
-def test_momentum_ranks_the_approved_window_and_nothing_else(momentum_features):
+def test_momentum_ranks_the_approved_window_and_nothing_else(momentum_features, portfolio_calendar):
     """Only mom_12_skip1 decides. Changing the other five features changes nothing."""
     assert portfolio.MOMENTUM_SCORE_COLUMN == "mom_12_skip1"
     altered = momentum_features.copy()
@@ -364,13 +373,14 @@ def test_momentum_ranks_the_approved_window_and_nothing_else(momentum_features):
         if name != portfolio.MOMENTUM_SCORE_COLUMN:
             altered[name] = -99.0
     pd.testing.assert_frame_equal(
-        portfolio.momentum_targets(altered), portfolio.momentum_targets(momentum_features)
+        portfolio.momentum_targets(altered, calendar=portfolio_calendar),
+        portfolio.momentum_targets(momentum_features, calendar=portfolio_calendar),
     )
 
 
-def test_the_momentum_score_is_the_feature_as_computed(momentum_features):
+def test_the_momentum_score_is_the_feature_as_computed(momentum_features, portfolio_calendar):
     """The score column is read, never recomputed."""
-    scores = portfolio.momentum_scores(momentum_features)
+    scores = portfolio.momentum_scores(momentum_features, calendar=portfolio_calendar)
     merged = scores.merge(
         momentum_features[["ticker", "entry_month", "mom_12_skip1"]],
         on=["ticker", "entry_month"],
@@ -1144,9 +1154,9 @@ def test_the_strategy_identifiers_are_stable_and_distinct(momentum, equal_weight
         assert set(plan.targets["strategy_id"]) == {plan.strategy_id}
 
 
-def test_momentum_and_a_later_model_share_one_ranking_rule(momentum_features):
+def test_momentum_and_a_later_model_share_one_ranking_rule(momentum_features, portfolio_calendar):
     """rank_cross_section takes any score table; the allocation rule is the same one."""
-    scores = portfolio.momentum_scores(momentum_features)
+    scores = portfolio.momentum_scores(momentum_features, calendar=portfolio_calendar)
     negated = scores.assign(score=-scores["score"])
     mirrored = portfolio.rank_cross_section(negated, strategy_id="probe")
     assert set(mirrored["strategy_id"]) == {"probe"}
@@ -1246,3 +1256,388 @@ def test_all_three_baselines_run_every_scenario_on_the_same_boundaries(
                 assert ledger.total_fees == 0.0
         # SPY still trades twice, whatever the rate.
         assert len(runs[portfolio.STRATEGY_SPY][rate].trades) == 2
+
+
+# =========================================================================
+# 7. Codex review corrections (STR-008 round one)
+# =========================================================================
+
+MOMENTUM_ENTRY_POINTS = ("momentum_targets", "momentum_plan")
+
+
+def momentum_targets_from(
+    entry_point: str, table: pd.DataFrame, *, calendar: pd.DataFrame, entry_months
+) -> pd.DataFrame:
+    """Produce the momentum targets table through one of the two public entry points."""
+    if entry_point == "momentum_targets":
+        return portfolio.momentum_targets(table, calendar=calendar, entry_months=entry_months)
+    return portfolio.momentum_plan(table, calendar=calendar, entry_months=entry_months).targets
+
+
+@pytest.fixture
+def tied_features(portfolio_calendar) -> pd.DataFrame:
+    """Four months of nine tied scores, so the tie rule decides every selection."""
+    tied = dict.fromkeys(UNIVERSE, 0.05)
+    return momentum_feature_table(
+        portfolio_calendar, {month.strftime("%Y-%m"): dict(tied) for month in RUN_MONTHS}
+    )
+
+
+# --- P2-1: the approved strategy cannot be redefined ----------------------
+
+
+@pytest.mark.parametrize("entry_point", MOMENTUM_ENTRY_POINTS)
+def test_nine_tied_scores_select_exactly_three_alphabetically(
+    entry_point, tied_features, portfolio_calendar
+):
+    """Through either public entry point: XLB, XLE and XLF, at one third each."""
+    targets = momentum_targets_from(
+        entry_point, tied_features, calendar=portfolio_calendar, entry_months=RUN_MONTHS
+    )
+    for month in RUN_MONTHS:
+        rows = targets.loc[targets["entry_month"] == month]
+        held = rows.loc[rows["weight"] > 0.0]
+        assert sorted(held["ticker"]) == ["XLB", "XLE", "XLF"], month
+        assert held["weight"].to_list() == [1 / 3] * 3, month
+        assert len(rows) == len(UNIVERSE)
+        assert math.fsum(rows["weight"]) == pytest.approx(1.0, abs=portfolio.WEIGHT_SUM_TOLERANCE)
+
+
+@pytest.mark.parametrize("entry_point", MOMENTUM_ENTRY_POINTS)
+def test_a_selection_size_cannot_be_requested_through_a_strategy_entry_point(
+    entry_point, tied_features, portfolio_calendar
+):
+    """`top_k` is not part of either momentum API: asking for one is a TypeError."""
+    with pytest.raises(TypeError, match="top_k"):
+        if entry_point == "momentum_targets":
+            portfolio.momentum_targets(tied_features, calendar=portfolio_calendar, top_k=1)  # type: ignore[call-arg]
+        else:
+            portfolio.momentum_plan(
+                tied_features,
+                calendar=portfolio_calendar,
+                entry_months=RUN_MONTHS,
+                top_k=1,  # type: ignore[call-arg]
+            )
+
+
+def test_a_reserved_identifier_cannot_publish_a_different_portfolio(
+    tied_features, portfolio_calendar
+):
+    """One holding is not momentum_top3 under another setting; it is another strategy."""
+    scores = portfolio.momentum_scores(tied_features, calendar=portfolio_calendar)
+    assert portfolio.APPROVED_SELECTION_SIZE[portfolio.STRATEGY_MOMENTUM] == 3
+
+    with pytest.raises(DataContractError, match="reserved_strategy_selection_size"):
+        portfolio.rank_cross_section(scores, strategy_id=portfolio.STRATEGY_MOMENTUM, top_k=1)
+
+    # Nor by relabelling a legitimately ranked single-name portfolio afterwards.
+    relabelled = portfolio.rank_cross_section(scores, strategy_id="probe", top_k=1).assign(
+        strategy_id=portfolio.STRATEGY_MOMENTUM
+    )
+    with pytest.raises(DataContractError, match="reserved_strategy_selection_size"):
+        portfolio.targets_from_ranking(relabelled)
+
+
+@pytest.mark.parametrize("top_k", [1, 2, 3, 5, 9])
+def test_the_generic_ranking_helper_stays_parameterized(top_k, tied_features, portfolio_calendar):
+    """`rank_cross_section` keeps its configurable size for a future legitimate use."""
+    scores = portfolio.momentum_scores(tied_features, calendar=portfolio_calendar)
+    ranking = portfolio.rank_cross_section(scores, strategy_id="probe", top_k=top_k)
+    per_month = ranking.groupby("entry_month")["selected"].sum()
+    assert per_month.to_list() == [top_k] * len(RUN_MONTHS)
+    targets = portfolio.targets_from_ranking(ranking)
+    held = targets.loc[targets["weight"] > 0.0]
+    assert len(held) == top_k * len(RUN_MONTHS)
+    assert held["weight"].unique().tolist() == [pytest.approx(1.0 / top_k)]
+    # Ties still resolve alphabetically, whatever the size.
+    january = held.loc[held["entry_month"] == RUN_MONTHS[0]]
+    assert sorted(january["ticker"]) == sorted(UNIVERSE)[:top_k]
+
+
+@pytest.mark.parametrize("top_k", [0, -1, 10])
+def test_an_out_of_range_selection_size_is_refused(top_k, tied_features, portfolio_calendar):
+    scores = portfolio.momentum_scores(tied_features, calendar=portfolio_calendar)
+    with pytest.raises(DataContractError, match="top_k_range"):
+        portfolio.rank_cross_section(scores, strategy_id="probe", top_k=top_k)
+
+
+# --- P2-2: the pinned cutoff binds both entry points ----------------------
+
+
+@pytest.mark.parametrize("entry_point", MOMENTUM_ENTRY_POINTS)
+def test_a_valid_prior_month_cutoff_succeeds(entry_point, momentum_features, portfolio_calendar):
+    """The approved cutoff is 18:00 New York on the preceding month's last session."""
+    targets = momentum_targets_from(
+        entry_point, momentum_features, calendar=portfolio_calendar, entry_months=RUN_MONTHS
+    )
+    assert len(targets) == len(UNIVERSE) * len(RUN_MONTHS)
+    for month in RUN_MONTHS:
+        timing = features.decision_timing(portfolio_calendar, month)
+        assert timing.feature_asof.tz_convert("America/New_York").hour == 18
+        assert timing.feature_asof < timing.execution_at
+
+
+@pytest.mark.parametrize("entry_point", MOMENTUM_ENTRY_POINTS)
+@pytest.mark.parametrize(
+    "offset",
+    ["one_second_before_execution", "one_second_after_cutoff", "one_second_before_cutoff"],
+)
+def test_a_cutoff_that_is_not_the_approved_instant_is_refused(
+    entry_point, offset, momentum_features, portfolio_calendar
+):
+    """Both entry points enforce the same rule: merely preceding execution is not enough."""
+    table = momentum_features.copy()
+    second = pd.Timedelta("1s")
+    if offset == "one_second_before_execution":
+        table["feature_asof"] = table["execution_at"] - second
+        # The weaker rule this replaced would have accepted it.
+        assert (table["feature_asof"] < table["execution_at"]).all()
+    elif offset == "one_second_after_cutoff":
+        table["feature_asof"] = table["feature_asof"] + second
+    else:
+        table["feature_asof"] = table["feature_asof"] - second
+    with pytest.raises(DataContractError, match="signal_cutoff_mismatch"):
+        momentum_targets_from(
+            entry_point, table, calendar=portfolio_calendar, entry_months=RUN_MONTHS
+        )
+
+
+@pytest.mark.parametrize("entry_point", MOMENTUM_ENTRY_POINTS)
+def test_missing_or_inconsistent_decision_timestamps_are_refused(
+    entry_point, momentum_features, portfolio_calendar
+):
+    """A cohort that disagrees with itself about its own cutoff cannot be ranked."""
+    for column in portfolio.DECISION_TIMESTAMP_COLUMNS:
+        dropped = momentum_features.drop(columns=[column])
+        with pytest.raises(DataContractError, match="required_columns"):
+            momentum_targets_from(
+                entry_point, dropped, calendar=portfolio_calendar, entry_months=RUN_MONTHS
+            )
+
+    inconsistent = momentum_features.copy()
+    position = inconsistent.index[0]
+    inconsistent.loc[position, "feature_asof"] = inconsistent.loc[
+        position, "feature_asof"
+    ] + pd.Timedelta("1h")
+    with pytest.raises(DataContractError, match="signal_cutoff_mismatch"):
+        momentum_targets_from(
+            entry_point, inconsistent, calendar=portfolio_calendar, entry_months=RUN_MONTHS
+        )
+
+
+@pytest.mark.parametrize("entry_point", MOMENTUM_ENTRY_POINTS)
+def test_an_early_close_entry_session_uses_the_pinned_calendars_own_time(
+    entry_point, early_close_calendar
+):
+    """July 3, 2017 opened its month and closed at 13:00; 16:00 is refused."""
+    assert pd.Timestamp("2017-07-03") in set(data.early_close_sessions(early_close_calendar))
+    timing = features.decision_timing(early_close_calendar, "2017-07-01")
+    assert timing.entry_session == pd.Timestamp("2017-07-03")
+    assert timing.execution_at == pd.Timestamp("2017-07-03 13:00", tz="America/New_York")
+    assert timing.signal_session == pd.Timestamp("2017-06-30")
+
+    months = features.entry_month_range("2017-07-01", "2017-07-01")
+    table = momentum_feature_table(
+        early_close_calendar, {"2017-07": descending_scores(list(UNIVERSE))}
+    )
+    targets = momentum_targets_from(
+        entry_point, table, calendar=early_close_calendar, entry_months=months
+    )
+    assert selected_tickers(targets, "2017-07") == ["XLB", "XLE", "XLF"]
+
+    regular = table.copy()
+    regular["execution_at"] = pd.Timestamp("2017-07-03 16:00", tz="America/New_York")
+    with pytest.raises(DataContractError, match="signal_cutoff_mismatch"):
+        momentum_targets_from(
+            entry_point, regular, calendar=early_close_calendar, entry_months=months
+        )
+
+
+@pytest.mark.parametrize("entry_point", MOMENTUM_ENTRY_POINTS)
+def test_a_holiday_cannot_be_an_entry_session(entry_point, momentum_features, portfolio_calendar):
+    """January 1 is a holiday: the January 2010 cohort executes on January 4."""
+    assert pd.Timestamp("2010-01-01") not in set(data.session_index(portfolio_calendar))
+    calendar_day = momentum_features.copy()
+    january = calendar_day["entry_month"] == pd.Timestamp("2010-01-01")
+    calendar_day.loc[january, "entry_session"] = pd.Timestamp("2010-01-01")
+    with pytest.raises(DataContractError, match="signal_cutoff_mismatch"):
+        momentum_targets_from(
+            entry_point, calendar_day, calendar=portfolio_calendar, entry_months=RUN_MONTHS
+        )
+
+
+def test_both_momentum_entry_points_enforce_equivalent_cutoff_rules(
+    momentum_features, portfolio_calendar
+):
+    """One shared validated path, so the two public APIs cannot diverge again."""
+    plan = portfolio.momentum_plan(
+        momentum_features, calendar=portfolio_calendar, entry_months=RUN_MONTHS
+    )
+    direct = portfolio.momentum_targets(
+        momentum_features, calendar=portfolio_calendar, entry_months=RUN_MONTHS
+    )
+    pd.testing.assert_frame_equal(plan.targets, direct)
+
+    broken = momentum_features.copy()
+    broken["feature_asof"] = broken["execution_at"] - pd.Timedelta("1s")
+    errors = []
+    for call in (
+        lambda: portfolio.momentum_targets(
+            broken, calendar=portfolio_calendar, entry_months=RUN_MONTHS
+        ),
+        lambda: portfolio.momentum_plan(
+            broken, calendar=portfolio_calendar, entry_months=RUN_MONTHS
+        ),
+        lambda: portfolio.momentum_targets(broken, calendar=portfolio_calendar),
+    ):
+        with pytest.raises(DataContractError) as caught:
+            call()
+        errors.append(str(caught.value))
+    assert len({error for error in errors}) == 1
+
+
+# --- P2-3: only the requested cohorts are read ----------------------------
+
+
+def test_an_unrequested_cohorts_defect_cannot_fail_or_change_a_run(
+    momentum_features, portfolio_calendar
+):
+    """March's scores belong to March. A January-February run must not read them."""
+    window = RUN_MONTHS[:2]
+    clean = portfolio.momentum_plan(
+        momentum_features, calendar=portfolio_calendar, entry_months=window
+    )
+    assert list(clean.targets["entry_month"].unique()) == list(window)
+
+    march = momentum_features["entry_month"] == pd.Timestamp("2010-03-01")
+    variants = {}
+    nan = momentum_features.copy()
+    nan.loc[march, "mom_12_skip1"] = float("nan")
+    variants["nonfinite March"] = nan
+    short = momentum_features.loc[~(march & (momentum_features["ticker"] == "XLK"))]
+    variants["incomplete March"] = short
+    late = momentum_features.copy()
+    late.loc[march, "feature_asof"] = late.loc[march, "execution_at"]
+    variants["March cutoff at execution"] = late
+    swapped = momentum_features.copy()
+    swapped.loc[march, "mom_12_skip1"] = [
+        99.0 if ticker in ("XLU", "XLV", "XLY") else 0.0 for ticker in swapped.loc[march, "ticker"]
+    ]
+    variants["March scores rewritten"] = swapped
+
+    for label, table in variants.items():
+        plan = portfolio.momentum_plan(table, calendar=portfolio_calendar, entry_months=window)
+        pd.testing.assert_frame_equal(plan.targets, clean.targets, obj=label)
+        pd.testing.assert_frame_equal(plan.ranking, clean.ranking, obj=label)
+        assert plan.boundaries == clean.boundaries, label
+        assert plan.liquidation_session == clean.liquidation_session, label
+        assert plan.entry_months == clean.entry_months, label
+        pd.testing.assert_frame_equal(
+            portfolio.momentum_targets(table, calendar=portfolio_calendar, entry_months=window),
+            clean.targets,
+            obj=label,
+        )
+
+
+@pytest.mark.parametrize("entry_point", MOMENTUM_ENTRY_POINTS)
+def test_requesting_the_defective_cohort_fails_with_the_right_error(
+    entry_point, momentum_features, portfolio_calendar
+):
+    """Validation is strict for every requested month, and skips none of them."""
+    march = momentum_features["entry_month"] == pd.Timestamp("2010-03-01")
+    nan = momentum_features.copy()
+    nan.loc[march, "mom_12_skip1"] = float("nan")
+    with pytest.raises(DataContractError, match="nonfinite_mom_12_skip1"):
+        momentum_targets_from(
+            entry_point, nan, calendar=portfolio_calendar, entry_months=RUN_MONTHS[:3]
+        )
+
+    short = momentum_features.loc[~(march & (momentum_features["ticker"] == "XLK"))]
+    with pytest.raises(DataContractError, match="incomplete_cohort"):
+        momentum_targets_from(
+            entry_point, short, calendar=portfolio_calendar, entry_months=RUN_MONTHS[:3]
+        )
+
+
+@pytest.mark.parametrize("entry_point", MOMENTUM_ENTRY_POINTS)
+@pytest.mark.parametrize("month", ["2010-01-01", "2010-02-01"])
+def test_a_malformed_requested_cohort_fails(
+    entry_point, month, momentum_features, portfolio_calendar
+):
+    """A defect inside the window is an error, never an automatic exclusion."""
+    window = RUN_MONTHS[:2]
+    mask = momentum_features["entry_month"] == pd.Timestamp(month)
+    broken = momentum_features.copy()
+    broken.loc[mask, "mom_12_skip1"] = float("inf")
+    with pytest.raises(DataContractError, match="nonfinite_mom_12_skip1"):
+        momentum_targets_from(entry_point, broken, calendar=portfolio_calendar, entry_months=window)
+
+    missing = momentum_features.loc[~mask]
+    with pytest.raises(DataContractError, match="missing_entry_month"):
+        momentum_targets_from(
+            entry_point, missing, calendar=portfolio_calendar, entry_months=window
+        )
+
+
+@pytest.mark.parametrize("entry_point", MOMENTUM_ENTRY_POINTS)
+def test_a_requested_month_absent_from_the_table_is_refused(
+    entry_point, momentum_features, portfolio_calendar
+):
+    """An absent cohort fails explicitly rather than shortening the run in silence."""
+    longer = features.entry_month_range("2010-01-01", "2010-05-01")
+    with pytest.raises(DataContractError, match="missing_entry_month"):
+        momentum_targets_from(
+            entry_point, momentum_features, calendar=portfolio_calendar, entry_months=longer
+        )
+
+
+def test_shuffled_rows_and_extra_valid_months_leave_the_window_unchanged(
+    momentum_features, portfolio_calendar, development_calendar
+):
+    """Selection depends on the requested cross-sections alone, in any row order.
+
+    The wider calendar is the same pinned XNYS schedule over a longer range, so the
+    decision timing of every month here is identical; it only lets a May 2010 cohort
+    exist, which the four-month fixture calendar cannot resolve an exit for.
+    """
+    window = RUN_MONTHS[:2]
+    expected = portfolio.momentum_plan(
+        momentum_features, calendar=portfolio_calendar, entry_months=window
+    )
+    shuffled = momentum_features.sample(frac=1.0, random_state=19).reset_index(drop=True)
+    assert not shuffled.equals(momentum_features)
+    actual = portfolio.momentum_plan(shuffled, calendar=portfolio_calendar, entry_months=window)
+    pd.testing.assert_frame_equal(actual.targets, expected.targets)
+    pd.testing.assert_frame_equal(actual.ranking, expected.ranking)
+    assert actual.boundaries == expected.boundaries
+
+    # A further valid month the run does not request changes nothing either.
+    assert features.decision_timing(development_calendar, "2010-01-01") == features.decision_timing(
+        portfolio_calendar, "2010-01-01"
+    )
+    extra = momentum_feature_table(
+        development_calendar, {"2010-05": descending_scores(list(reversed(UNIVERSE)))}
+    )
+    widened = pd.concat([momentum_features, extra], ignore_index=True)
+    enlarged = portfolio.momentum_plan(widened, calendar=development_calendar, entry_months=window)
+    pd.testing.assert_frame_equal(enlarged.targets, expected.targets)
+    pd.testing.assert_frame_equal(enlarged.ranking, expected.ranking)
+    assert enlarged.boundaries == expected.boundaries
+    assert enlarged.liquidation_session == expected.liquidation_session
+
+
+def test_no_entry_months_requests_every_cohort_and_validates_each(
+    momentum_features, portfolio_calendar
+):
+    """Omitting the window means every month in the table, each validated strictly."""
+    everything = portfolio.momentum_targets(momentum_features, calendar=portfolio_calendar)
+    windowed = portfolio.momentum_targets(
+        momentum_features, calendar=portfolio_calendar, entry_months=RUN_MONTHS
+    )
+    pd.testing.assert_frame_equal(everything, windowed)
+
+    march = momentum_features["entry_month"] == pd.Timestamp("2010-03-01")
+    nan = momentum_features.copy()
+    nan.loc[march, "mom_12_skip1"] = float("nan")
+    with pytest.raises(DataContractError, match="nonfinite_mom_12_skip1"):
+        portfolio.momentum_targets(nan, calendar=portfolio_calendar)

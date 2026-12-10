@@ -234,17 +234,28 @@ SPY is the market benchmark. It is never a tenth ranking candidate: it has no fe
 ### Target generation
 
 ```python
-scores  = portfolio.momentum_scores(features_table)                 # entry_month, ticker, score
+targets = portfolio.momentum_targets(features_table, calendar=calendar, entry_months=months)
+
+# the same path, in its three steps
+scores  = portfolio.momentum_scores(features_table, calendar=calendar, entry_months=months)
 ranking = portfolio.rank_cross_section(scores, strategy_id=portfolio.STRATEGY_MOMENTUM)
-targets = portfolio.targets_from_ranking(ranking)                   # or momentum_targets(features_table)
+targets = portfolio.targets_from_ranking(ranking)
 
 targets = portfolio.equal_weight_targets(entry_months)
 targets = portfolio.spy_targets(entry_months)
 ```
 
-`momentum_scores` reads `mom_12_skip1` as STR-005 computed it and recomputes nothing; `MOMENTUM_SCORE_COLUMN` names it once, so there is exactly one momentum window in the implementation. It refuses a frame carrying any future-dependent column — a label, a forward return, an exit timestamp — so a ranking decision cannot depend on information the cutoff had not produced; it refuses a month that is incomplete, duplicated, substituted, or holds a nonfinite score; and it refuses a month whose signal does not precede its own execution.
+`momentum_scores` is the **one validated path** into the momentum strategy: `momentum_targets` and `momentum_plan` both go through it, so their rules cannot diverge. It reads `mom_12_skip1` as STR-005 computed it and recomputes nothing; `MOMENTUM_SCORE_COLUMN` names it once, so there is exactly one momentum window in the implementation.
+
+`calendar` is required. Each decision's cutoff must be the pinned calendar's own 18:00 America/New_York instant on the last exchange session of the preceding month, and its execution the **actual** close of the first session of the entry month — 13:00 on an early close, and never a holiday. There is no weaker check to fall back on when the calendar is absent: a cutoff that merely precedes execution is refused, including one a second before it.
+
+`entry_months` names the cohorts a run requests. They are selected **first** and validated afterwards, so a defect in a month the run does not use can neither fail it nor change its targets, while a requested month absent from the table is a separate, explicit error — nothing is skipped, filled, or excluded automatically. Omitting the argument requests every month the table carries, each then validated just as strictly.
+
+Validation refuses a frame carrying any future-dependent column — a label, a forward return, an exit timestamp — so a ranking decision cannot depend on information the cutoff had not produced; a requested month that is incomplete, duplicated, substituted, or holds a nonfinite score; a cohort containing SPY; and a month whose signal does not precede its own execution.
 
 `rank_cross_section` sorts by `(-score, ticker)` and nothing else. Because a ticker appears once per month that key is unique, so **the input's row order cannot change the ranking or the selection**. It is the shared allocation rule the protocol gives momentum and, later, Ridge: the same top-three rule applied to whichever score table is supplied. `targets_from_ranking` then assigns `1/k` to each selected ETF and zero to the rest, and validates that each month's weights sum to one — they are never normalized to make that true.
+
+**The approved strategy cannot be redefined.** Neither `momentum_targets` nor `momentum_plan` takes a selection size: momentum is three equally weighted holdings, and a differently sized portfolio is a different strategy rather than the same one under another setting. `rank_cross_section` keeps its configurable `top_k` for a future legitimate use, but `APPROVED_SELECTION_SIZE` pins every reserved identifier, and the pin is enforced both there and in `targets_from_ranking` — so a hand-edited `selected` column cannot publish a one-name portfolio as `momentum_top3` either.
 
 ### Execution schedule
 
@@ -261,7 +272,7 @@ A `BaselinePlan` states what a strategy intends, before any cost rate is chosen:
 - internal rebalance or exit: the first exchange-session close of the following month, so existing positions earn the execution session's return before any trade;
 - terminal exit: the first exchange-session close of the month after the last entry month, where the final cohort is liquidated and nothing is opened.
 
-`momentum_plan` additionally requires the features table to carry the calendar's **own** cutoff, entry session, and execution instant for every month it runs, so a table whose timestamps disagree is refused rather than ranked on information that was unavailable.
+`momentum_plan` validates exactly the months it runs, through the shared path above, so a table whose timestamps disagree with the calendar is refused rather than ranked on information that was unavailable. Like `momentum_targets`, it takes no selection size.
 
 `entry_months` is always explicit; there is no default window, so nothing here opens the reserved holdout by itself. The months must be consecutive, ascending, and unique: a continuous portfolio holds through every month of its window, and a gap is an error rather than a silently shortened evaluation. Development is therefore one continuous portfolio from the January 2010 entry to the January 2018 exit, with no reset at the 2012, 2014, or 2016 reporting-block boundaries — those are reporting labels, not new portfolios. The final window starts independently in cash and inherits no development position.
 
@@ -283,7 +294,7 @@ Monthly comparability instead comes from a separate, read-only schedule. `spy_pl
 
 | Table | Key | What it records |
 |---|---|---|
-| scores | entry_month, ticker | the ranking input: one finite score per candidate per month |
+| scores | entry_month, ticker | the ranking input: one finite score per candidate per month. Built from a feature table that must also carry `feature_asof`, `entry_session` and `execution_at` for the pinned-calendar cutoff check |
 | ranking | strategy_id, entry_month, ticker | `score`, `rank` (1 is best), `selected` — the audit trail of how the targets were chosen |
 | targets | strategy_id, ticker, entry_month | `weight >= 0`, all nine candidate rows including the zeros, summing to one for an invested portfolio, with the tie order documented above |
 
@@ -295,7 +306,9 @@ Ledger outputs are the engine's five tables, unchanged, keyed by `strategy_id` a
 uv run --locked --offline pytest tests/unit/test_baselines.py -q
 ```
 
-Seventy offline tests drive the baselines on committed synthetic fixtures with independently derived expectations: the entry equation for nine and for three holdings, a complete-replacement chain of `V0 (1-c)^3 / (1+c)^3`, a flat SPY round trip of `V0 (1-c)/(1+c)`, a `+10%` single interval of `1.10 (1-c)/(1+c) - 1`, and an equal-weight drift boundary solved by hand from the rebalance equation for a stated buy/sell pattern whose self-consistency the test then checks. Ranking is tested against score vectors whose winners can be read off by eye, including a three-way tie across the selection boundary.
+A hundred and nine offline tests drive the baselines on committed synthetic fixtures with independently derived expectations: the entry equation for nine and for three holdings, a complete-replacement chain of `V0 (1-c)^3 / (1+c)^3`, a flat SPY round trip of `V0 (1-c)/(1+c)`, a `+10%` single interval of `1.10 (1-c)/(1+c) - 1`, and an equal-weight drift boundary solved by hand from the rebalance equation for a stated buy/sell pattern whose self-consistency the test then checks. Ranking is tested against score vectors whose winners can be read off by eye, including a three-way tie across the selection boundary.
+
+Both momentum entry points are exercised against the same cases, so their validation cannot drift apart: a cutoff a second before execution, a second either side of the approved instant, a January 1 holiday, and the July 3, 2017 early close — a session that both opened its month and closed at 13:00. A separate group shows that a defective, rewritten, or absent cohort outside the requested window leaves a run's targets, ranking, boundaries and terminal session bit-identical, while the same defect inside the window fails.
 
 ### Known limitations
 
