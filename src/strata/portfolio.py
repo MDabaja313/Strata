@@ -1,10 +1,16 @@
-"""Exact self-financing portfolio accounting for Strata (STR-007).
+"""Score ranking, target weights, and exact self-financing accounting (STR-007/008).
 
 This module implements ``docs/portfolio_accounting.md`` as written. It owns the
-responsibilities ``docs/architecture.md`` assigns to ``portfolio.py``: marking holdings
-to daily adjusted closes, solving post-cost target weights, funding every fee from
-inside the portfolio, and keeping a reconciliable ledger. It fits no model, ranks no
-score, chooses no target, and computes no performance metric.
+responsibilities ``docs/architecture.md`` assigns to ``portfolio.py``: ranking scores
+into targets, marking holdings to daily adjusted closes, solving post-cost target
+weights, funding every fee from inside the portfolio, and keeping a reconciliable
+ledger. It fits no model and computes no performance metric, and no target here is
+normalized using a future return.
+
+The two halves are kept apart. Ranking and target construction (STR-008) are pure
+table transformations that know nothing of fees, NAV, or the solver; the accounting
+engine (STR-007) knows nothing of momentum, benchmarks, or where a weight came from.
+There is one accounting solver, and every baseline runs through it.
 
 **Self-financing.** At every boundary the fee is paid out of the portfolio, so the
 post-cost NAV solves
@@ -36,8 +42,10 @@ Nothing is rounded: holdings stay fractional, and no internal value is rounded t
 cents or shares. Each cost scenario funds its own trades, so a net result is never a
 flat subtraction from a gross equity curve.
 
-This module evaluates no strategy and reads no holdout outcome. It is driven entirely
-by the boundaries, targets, prices, and cost rate its caller supplies.
+This module reads no holdout outcome and reports no performance figure. The accounting
+engine is driven entirely by the boundaries, targets, prices, and cost rate its caller
+supplies, and the baseline helpers require an explicit list of entry months: no window
+is assumed, so nothing here opens the reserved final holdout by default.
 """
 
 from __future__ import annotations
@@ -50,7 +58,7 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
-from strata import data
+from strata import data, features
 from strata.data import DataContractError, Violation
 
 # --- contract constants ---------------------------------------------------
@@ -823,6 +831,28 @@ class Boundary:
     weights: Mapping[str, float]
 
 
+@dataclass(frozen=True)
+class ReportingBoundary:
+    """A read-only monthly boundary: it opens a reporting interval and trades nothing.
+
+    A buy-and-hold benchmark trades twice, at entry and at liquidation, but the
+    protocol still requires its returns on the same monthly boundaries as a monthly
+    strategy. Supplying these alongside the trading boundaries splits
+    ``interval_returns`` at each month *without* creating a trade, a fee, or a target:
+    the session stays an ordinary mark, and the interval opening there starts at that
+    session's marked NAV, which is also the previous interval's end. Entry and terminal
+    costs therefore stay in the first and last intervals, no internal fee appears, and
+    the reported returns still compound to final cash over initial cash.
+
+    This is a reporting instruction, never a rebalance instruction: a reporting
+    boundary carries no weights, and :func:`run_ledger` refuses one that falls on an
+    execution boundary.
+    """
+
+    entry_month: pd.Timestamp
+    session_date: pd.Timestamp
+
+
 def _price_panel(prices: pd.DataFrame, sessions: pd.DatetimeIndex) -> pd.DataFrame:
     """Return adjusted closes as a session-by-ticker panel, validating completeness."""
     data.validate_price_schema(prices)
@@ -894,10 +924,92 @@ def _price_panel(prices: pd.DataFrame, sessions: pd.DatetimeIndex) -> pd.DataFra
     return window
 
 
+def _check_reporting(
+    boundaries: Sequence[Boundary],
+    reporting: Sequence[ReportingBoundary],
+    terminal: pd.Timestamp,
+) -> None:
+    """Validate read-only reporting boundaries against the trading schedule.
+
+    A reporting boundary may not fall on an execution boundary, outside the run
+    window, or twice; its entry month may not be a trading cohort's month or repeat;
+    and the merged schedule's entry months must still ascend with their sessions, so
+    one cohort's exit is always the next one's entry.
+    """
+    trading_sessions = {pd.Timestamp(boundary.session_date) for boundary in boundaries}
+    trading_months = {pd.Timestamp(boundary.entry_month) for boundary in boundaries}
+    first = min(trading_sessions)
+
+    report_sessions = [pd.Timestamp(item.session_date) for item in reporting]
+    report_months = [pd.Timestamp(item.entry_month) for item in reporting]
+
+    clashing = sorted({_session_id(s) for s in report_sessions if s in trading_sessions})
+    if clashing:
+        _raise(
+            "portfolio",
+            "reporting_boundary_trades",
+            (
+                "a reporting boundary may not fall on an execution boundary; a monthly "
+                "report is not a trade and must not be represented as one"
+            ),
+            tuple(clashing),
+        )
+
+    outside = sorted({_session_id(s) for s in report_sessions if s <= first or s >= terminal})
+    if outside:
+        _raise(
+            "portfolio",
+            "reporting_boundary_window",
+            (
+                "a reporting boundary must fall strictly between the first execution "
+                "boundary and the terminal liquidation; nothing is held outside that window"
+            ),
+            tuple(outside),
+        )
+
+    duplicated = sorted({_session_id(s) for s in report_sessions if report_sessions.count(s) > 1})
+    if duplicated:
+        _raise(
+            "portfolio",
+            "duplicate_reporting_boundary",
+            "a reporting session appears twice; one session opens one reporting interval",
+            tuple(duplicated),
+        )
+
+    repeated = sorted(
+        {
+            pd.Timestamp(month).strftime("%Y-%m")
+            for month in report_months
+            if report_months.count(month) > 1 or month in trading_months
+        }
+    )
+    if repeated:
+        _raise(
+            "portfolio",
+            "duplicate_entry_month",
+            "an entry month appears twice across the trading and reporting schedules",
+            tuple(repeated),
+        )
+
+    merged = sorted(
+        [(pd.Timestamp(b.session_date), pd.Timestamp(b.entry_month)) for b in boundaries]
+        + list(zip(report_sessions, report_months))
+    )
+    ordered_months = [month for _, month in merged]
+    if ordered_months != sorted(ordered_months):
+        _raise(
+            "portfolio",
+            "entry_month_order",
+            "entry months must ascend with their sessions across the merged schedule",
+            tuple(pd.Timestamp(month).strftime("%Y-%m") for month in ordered_months),
+        )
+
+
 def _run_sessions(
     calendar: pd.DataFrame,
     boundaries: Sequence[Boundary],
     liquidation_session: pd.Timestamp,
+    reporting: Sequence[ReportingBoundary] = (),
 ) -> pd.DatetimeIndex:
     """Validate the boundary schedule against the calendar and return the run window."""
     if not boundaries:
@@ -909,6 +1021,11 @@ def _run_sessions(
         _session_id(boundary.session_date)
         for boundary in boundaries
         if pd.Timestamp(boundary.session_date) not in known
+    ]
+    off_calendar += [
+        _session_id(item.session_date)
+        for item in reporting
+        if pd.Timestamp(item.session_date) not in known
     ]
     if pd.Timestamp(liquidation_session) not in known:
         off_calendar.append(_session_id(liquidation_session))
@@ -967,6 +1084,8 @@ def _run_sessions(
                 "held to its exit and no new cohort is opened there"
             ),
         )
+    if reporting:
+        _check_reporting(boundaries, reporting, terminal)
     return sessions[(sessions >= ordered[0]) & (sessions <= terminal)]
 
 
@@ -1041,6 +1160,7 @@ def run_ledger(
     *,
     calendar: pd.DataFrame,
     boundaries: Sequence[Boundary],
+    reporting_boundaries: Sequence[ReportingBoundary] = (),
     liquidation_session: object,
     cost_rate: float,
     initial_cash: float = DEFAULT_INITIAL_CASH,
@@ -1054,6 +1174,12 @@ def run_ledger(
     to that session's adjusted close first; a boundary session then solves its targets
     against those drifted values and funds its fee from inside the portfolio, and the
     terminal session sells everything to cash.
+
+    ``reporting_boundaries`` are optional read-only monthly boundaries, for a strategy
+    whose reporting cadence is finer than its trading cadence. Each one splits
+    ``interval_returns`` at that session without trading anything: see
+    :class:`ReportingBoundary`. Supplying none -- the default -- leaves one interval per
+    trading boundary, which is what a monthly strategy wants.
 
     ``risk_free`` is optional. When a ``daily_rf`` table is supplied, each interval's
     risk-free holding return is compounded over ``entry < session <= exit``; otherwise
@@ -1077,7 +1203,9 @@ def run_ledger(
     if not str(strategy_id).strip():
         _raise("portfolio", "missing_strategy_id", "a non-empty strategy_id is required")
 
-    sessions = _run_sessions(calendar, boundaries, pd.Timestamp(liquidation_session))
+    sessions = _run_sessions(
+        calendar, boundaries, pd.Timestamp(liquidation_session), reporting_boundaries
+    )
     panel = _price_panel(prices, sessions)
     tickers = tuple(panel.columns)
     terminal = pd.Timestamp(liquidation_session)
@@ -1099,6 +1227,7 @@ def run_ledger(
         )
 
     schedule = {pd.Timestamp(boundary.session_date): boundary for boundary in boundaries}
+    reports = {pd.Timestamp(item.session_date): item for item in reporting_boundaries}
     values = dict.fromkeys(tickers, 0.0)
 
     nav_rows: list[dict[str, object]] = []
@@ -1109,6 +1238,10 @@ def run_ledger(
     cohorts: list[tuple[pd.Timestamp, pd.Timestamp, float]] = []
     marked_navs: dict[pd.Timestamp, float] = {}
     previous: pd.Timestamp | None = None
+    # Trades executed so far, which is what makes a boundary an entry rather than a
+    # rebalance. A reporting boundary opens a cohort without trading, so the count of
+    # open cohorts no longer answers that question.
+    executed = 0
 
     def _record_holdings(session: pd.Timestamp, phase: str, held: Mapping[str, float], nav: float):
         for ticker in tickers:
@@ -1148,7 +1281,7 @@ def run_ledger(
             event_type = EVENT_LIQUIDATION
             solution = solve_liquidation(values, cash=cash, cost_rate=cost)
         elif session in schedule:
-            event_type = EVENT_ENTRY if not cohorts else EVENT_REBALANCE
+            event_type = EVENT_ENTRY if executed == 0 else EVENT_REBALANCE
             boundary = schedule[session]
             weights = {ticker: float(boundary.weights.get(ticker, 0.0)) for ticker in tickers}
             solution = solve_rebalance(
@@ -1156,6 +1289,13 @@ def run_ledger(
             )
         else:
             event_type = EVENT_MARK
+            if session in reports:
+                # A read-only monthly reporting boundary. The session stays a mark:
+                # nothing is bought, sold, or charged, and the targets are untouched.
+                # It only opens the next reporting interval at this session's marked
+                # NAV, which is exactly the NAV ending the previous interval, so the
+                # reported returns still telescope to realized wealth.
+                cohorts.append((pd.Timestamp(reports[session].entry_month), session, marked_nav))
 
         fee = 0.0
         if solution is not None:
@@ -1177,6 +1317,7 @@ def run_ledger(
             fee = solution.fee
             if event_type != EVENT_LIQUIDATION:
                 cohorts.append((entry_month, session, solution.pre_nav))
+                executed += 1
             for ticker in tickers:
                 trade_rows.append(
                     {
@@ -1285,6 +1426,10 @@ def _interval_rows(
     realized after terminal liquidation for the last one. Because one cohort's exit
     NAV is the next one's start NAV, the reported returns telescope to realized wealth,
     and no boundary fee is charged into two neighbouring intervals.
+
+    A cohort opened by a :class:`ReportingBoundary` is attributed the same way, except
+    that its start NAV is simply that session's marked NAV: no trade happened there, so
+    there is no fee to place on either side of it.
     """
     rates = _risk_free_rates(risk_free) if risk_free is not None else None
     rows: list[dict[str, object]] = []
@@ -1577,4 +1722,692 @@ def _typed_intervals(rows: Sequence[Mapping[str, object]]) -> pd.DataFrame:
         floats=("cost_rate", "start_nav", "end_nav", "net_return", "rf_return"),
         booleans=("terminal",),
         sort=INTERVAL_RETURNS_KEY,
+    )
+
+
+# --- baseline strategy targets (STR-008) ----------------------------------
+#
+# Everything below turns scores and entry months into *target tables* and *calendar
+# boundaries*. It is deliberately free of fees, NAV, and the solver: a target is a
+# fraction of post-cost NAV, and what that NAV turns out to be is the accounting
+# engine's business alone. Nothing here reads a realized return, a label, or a price.
+
+STRATEGY_MOMENTUM = "momentum_top3"
+STRATEGY_EQUAL_WEIGHT = "equal_weight_nine"
+STRATEGY_SPY = "spy_buy_and_hold"
+BASELINE_STRATEGY_IDS: tuple[str, ...] = (STRATEGY_MOMENTUM, STRATEGY_EQUAL_WEIGHT, STRATEGY_SPY)
+
+# The protocol's momentum signal, ranked directly as STR-005 computed it. Named as a
+# constant so there is exactly one momentum window in the implementation: no
+# alternative lookback, no transformation, and no fitted model.
+MOMENTUM_SCORE_COLUMN = "mom_12_skip1"
+
+# A ranking portfolio holds the highest three of the nine candidates, equally.
+TOP_K = 3
+TOP_K_WEIGHT = 1.0 / TOP_K
+
+# The equal-weight benchmark holds all nine candidates, equally.
+EQUAL_WEIGHT_COUNT = len(data.UNIVERSE)
+EQUAL_WEIGHT = 1.0 / EQUAL_WEIGHT_COUNT
+
+SCORES_KEY: tuple[str, ...] = ("entry_month", "ticker")
+SCORES_COLUMNS: tuple[str, ...] = (*SCORES_KEY, "score")
+
+RANKING_KEY: tuple[str, ...] = ("strategy_id", "entry_month", "ticker")
+RANKING_COLUMNS: tuple[str, ...] = (*RANKING_KEY, "score", "rank", "selected")
+
+# The data dictionary's key. Rows are sorted chronologically, then by ticker, because
+# that is the order a reader audits them in; the key itself is unaffected.
+TARGETS_KEY: tuple[str, ...] = ("strategy_id", "ticker", "entry_month")
+TARGETS_COLUMNS: tuple[str, ...] = ("strategy_id", "entry_month", "ticker", "weight")
+TARGETS_SORT: tuple[str, ...] = ("strategy_id", "entry_month", "ticker")
+
+# Timestamps a decision must carry, and which must equal the pinned calendar's own
+# derivation of them for that entry month.
+DECISION_TIMESTAMP_COLUMNS: tuple[str, ...] = ("feature_asof", "entry_session", "execution_at")
+
+
+def _month_id(month: object) -> str:
+    return pd.Timestamp(month).strftime("%Y-%m")
+
+
+def entry_month_sequence(entry_months: Sequence[object]) -> tuple[pd.Timestamp, ...]:
+    """Validate an explicit run window: ascending, unique, consecutive month labels.
+
+    A continuous portfolio has no skipped month, so a gap is an error rather than a
+    silently shortened evaluation window. There is no default: the caller states the
+    months, which is why no helper here can open the reserved holdout by itself.
+    """
+    months = tuple(features.month_label(value) for value in entry_months)
+    if not months:
+        _raise("targets", "no_entry_months", "at least one entry month is required")
+    repeated = sorted({_month_id(month) for month in months if months.count(month) > 1})
+    if repeated:
+        _raise(
+            "targets",
+            "duplicate_entry_month",
+            "an entry month appears twice; one cohort opens once",
+            tuple(repeated),
+        )
+    if list(months) != sorted(months):
+        _raise(
+            "targets",
+            "entry_month_order",
+            "entry months must be supplied in ascending order",
+            tuple(_month_id(month) for month in months),
+        )
+    expected = features.entry_month_range(months[0], months[-1])
+    if months != expected:
+        missing = tuple(_month_id(month) for month in expected if month not in set(months))
+        _raise(
+            "targets",
+            "entry_month_gap",
+            (
+                "the entry months must be consecutive; a continuous portfolio holds "
+                "through every month of its window and is never reset between them"
+            ),
+            missing[:8],
+        )
+    return months
+
+
+def _require_columns(frame: pd.DataFrame, table: str, required: Sequence[str]) -> None:
+    missing = tuple(name for name in required if name not in frame.columns)
+    if missing:
+        _raise(table, "required_columns", f"the {table} table is missing required columns", missing)
+
+
+def _check_cohorts(frame: pd.DataFrame, table: str) -> None:
+    """Require every decision month to carry exactly the nine approved candidates.
+
+    The universe is the protocol's exact list, so a substituted, unknown, missing, or
+    duplicated ticker is an error, and SPY -- the market benchmark -- can never enter a
+    ranking cohort. An incomplete month is rejected rather than ranked short.
+    """
+    approved = set(data.UNIVERSE)
+    benchmark = sorted(
+        {
+            _month_id(month)
+            for month, ticker in zip(frame["entry_month"], frame["ticker"])
+            if ticker == data.BENCHMARK
+        }
+    )
+    if benchmark:
+        _raise(
+            table,
+            "benchmark_is_not_a_candidate",
+            (
+                f"{data.BENCHMARK} is the market benchmark, never a tenth ranking "
+                "candidate; it has no features, no score, and no place in a cohort"
+            ),
+            tuple(benchmark),
+        )
+
+    offenders: list[str] = []
+    for month, group in frame.groupby("entry_month", sort=True):
+        tickers = list(group["ticker"])
+        if len(tickers) != len(set(tickers)):
+            offenders.append(f"{_month_id(month)}|duplicate")
+        elif set(tickers) != approved:
+            unknown = sorted(set(tickers) - approved)
+            absent = sorted(approved - set(tickers))
+            detail = "unknown=" + ",".join(unknown) if unknown else "missing=" + ",".join(absent)
+            offenders.append(f"{_month_id(month)}|{detail}")
+    if offenders:
+        _raise(
+            table,
+            "incomplete_cohort",
+            (
+                "each decision month must carry exactly the nine approved ETFs once; a "
+                "month is ranked whole or not at all"
+            ),
+            tuple(offenders[:8]),
+        )
+
+
+def _check_finite_scores(frame: pd.DataFrame, table: str, column: str) -> None:
+    values = frame[column].to_numpy(dtype="float64")
+    invalid = ~np.isfinite(values)
+    if invalid.any():
+        offenders = frame.loc[invalid, ["entry_month", "ticker"]]
+        _raise(
+            table,
+            f"nonfinite_{column}",
+            (
+                f"{column} must be finite for every candidate; a NaN or infinity is an "
+                "error, never imputed and never ranked"
+            ),
+            tuple(
+                f"{_month_id(row.entry_month)}|{row.ticker}"
+                for row in offenders.itertuples(index=False)
+            ),
+        )
+
+
+def validate_signal_timing(feature_table: pd.DataFrame, *, calendar: pd.DataFrame) -> None:
+    """Require each decision's recorded timestamps to be the calendar's own.
+
+    The approved cutoff is 18:00 America/New_York on the last exchange session of the
+    preceding month, and execution is the first session close of the entry month.
+    Those instants come from the pinned calendar through
+    :func:`strata.features.decision_timing`, never from whichever price rows exist, so
+    a table whose ``feature_asof`` or ``execution_at`` disagrees with the calendar is
+    refused: it would mean ranking on information unavailable at the cutoff, or
+    executing at a session the exchange did not hold.
+    """
+    _require_columns(feature_table, "targets", ("entry_month", *DECISION_TIMESTAMP_COLUMNS))
+    offenders: list[str] = []
+    for month, group in feature_table.groupby("entry_month", sort=True):
+        timing = features.decision_timing(calendar, month)
+        for column, expected in (
+            ("feature_asof", timing.feature_asof),
+            ("entry_session", timing.entry_session),
+            ("execution_at", timing.execution_at),
+        ):
+            actual = pd.unique(group[column])
+            if len(actual) != 1 or pd.Timestamp(actual[0]) != pd.Timestamp(expected):
+                offenders.append(f"{_month_id(month)}|{column}")
+    if offenders:
+        _raise(
+            "targets",
+            "signal_cutoff_mismatch",
+            (
+                "every decision's cutoff, entry session, and execution instant must equal "
+                "the pinned calendar's own derivation for that entry month"
+            ),
+            tuple(offenders[:8]),
+        )
+
+
+def momentum_scores(feature_table: pd.DataFrame) -> pd.DataFrame:
+    """Read STR-005's ``mom_12_skip1`` column as a ranking score table.
+
+    The score *is* the feature, recomputed by nothing here. The frame is rejected if it
+    carries any future-dependent column -- a label, a forward return, or an exit
+    timestamp -- so a ranking decision cannot depend on information the cutoff had not
+    produced; if any month is incomplete, holds an unknown or duplicated ticker,
+    includes the benchmark, or carries a nonfinite score; or if a month's signal does
+    not precede its own execution.
+    """
+    _require_columns(
+        feature_table,
+        "targets",
+        ("ticker", "entry_month", "feature_asof", "execution_at", MOMENTUM_SCORE_COLUMN),
+    )
+    features.assert_no_future_columns(feature_table, context="momentum ranking scores")
+
+    frame = feature_table[
+        ["ticker", "entry_month", "feature_asof", "execution_at", MOMENTUM_SCORE_COLUMN]
+    ].copy()
+    frame["entry_month"] = [features.month_label(value) for value in frame["entry_month"]]
+    frame["ticker"] = frame["ticker"].astype(object)
+    _check_cohorts(frame, "targets")
+    _check_finite_scores(frame, "targets", MOMENTUM_SCORE_COLUMN)
+
+    late = sorted(
+        {
+            _month_id(month)
+            for month, group in frame.groupby("entry_month", sort=True)
+            if not (
+                pd.Timestamp(group["feature_asof"].max())
+                < pd.Timestamp(group["execution_at"].min())
+            )
+        }
+    )
+    if late:
+        _raise(
+            "targets",
+            "signal_after_execution",
+            (
+                "a month's feature cutoff must precede its execution close; a score known "
+                "only at or after the trade cannot decide that trade"
+            ),
+            tuple(late),
+        )
+
+    scores = frame.rename(columns={MOMENTUM_SCORE_COLUMN: "score"})
+    return _typed_scores(scores.to_dict("records"))
+
+
+def rank_cross_section(
+    scores: pd.DataFrame, *, strategy_id: str, top_k: int = TOP_K
+) -> pd.DataFrame:
+    """Rank each month's nine candidates and mark the highest ``top_k``.
+
+    Descending score, with exact ties broken by **ascending ticker**. The sort key is
+    ``(-score, ticker)`` and nothing else, and a ticker appears once per month, so the
+    key is unique: the input's row order cannot change the ranking or the selection.
+
+    This is the shared ranking rule the protocol gives momentum and, later, Ridge --
+    the same top-three allocation applied to whichever score table is supplied. It
+    knows nothing of fees, NAV, or holdings.
+    """
+    _require_columns(scores, "ranking", SCORES_COLUMNS)
+    if not str(strategy_id).strip():
+        _raise("ranking", "missing_strategy_id", "a non-empty strategy_id is required")
+    if not 1 <= int(top_k) <= len(data.UNIVERSE):
+        _raise(
+            "ranking",
+            "top_k_range",
+            f"top_k must be between 1 and {len(data.UNIVERSE)}; it is {top_k!r}",
+        )
+
+    frame = scores[list(SCORES_COLUMNS)].copy()
+    frame["entry_month"] = [features.month_label(value) for value in frame["entry_month"]]
+    frame["ticker"] = frame["ticker"].astype(object)
+    _check_cohorts(frame, "ranking")
+    _check_finite_scores(frame, "ranking", "score")
+
+    ordered = frame.sort_values(
+        ["entry_month", "score", "ticker"], ascending=[True, False, True], kind="mergesort"
+    )
+    ordered["rank"] = ordered.groupby("entry_month", sort=True).cumcount() + 1
+    ordered["selected"] = ordered["rank"] <= int(top_k)
+    ordered["strategy_id"] = str(strategy_id)
+    return _typed_ranking(ordered.to_dict("records"))
+
+
+def targets_from_ranking(ranking: pd.DataFrame) -> pd.DataFrame:
+    """Turn a ranking into target weights: ``1/k`` to each selected ETF, zero elsewhere.
+
+    Every candidate keeps a row, including the ones holding nothing, so a reader can
+    see what was *not* bought as well as what was. The weights of a month sum to one
+    within :data:`WEIGHT_SUM_TOLERANCE`; they are never normalized to make that true.
+    """
+    _require_columns(ranking, "targets", (*RANKING_KEY, "selected"))
+    frame = ranking[[*RANKING_KEY, "selected"]].copy()
+    frame["entry_month"] = [features.month_label(value) for value in frame["entry_month"]]
+    frame["ticker"] = frame["ticker"].astype(object)
+    _check_cohorts(frame, "targets")
+
+    counts = frame.groupby("entry_month", sort=True)["selected"].sum()
+    sizes = sorted({int(count) for count in counts})
+    if len(sizes) != 1 or sizes[0] < 1:
+        _raise(
+            "targets",
+            "selection_size",
+            (
+                "every month must select the same positive number of holdings; a month "
+                f"holding a different count is an error. Counts seen: {sizes}"
+            ),
+        )
+    weight = 1.0 / sizes[0]
+    frame["weight"] = [weight if bool(flag) else 0.0 for flag in frame["selected"]]
+    return _typed_targets(frame.to_dict("records"))
+
+
+def momentum_targets(feature_table: pd.DataFrame, *, top_k: int = TOP_K) -> pd.DataFrame:
+    """``mom_12_skip1`` scores, ranked, as the momentum strategy's target table."""
+    ranking = rank_cross_section(
+        momentum_scores(feature_table), strategy_id=STRATEGY_MOMENTUM, top_k=top_k
+    )
+    return targets_from_ranking(ranking)
+
+
+def equal_weight_targets(entry_months: Sequence[object]) -> pd.DataFrame:
+    """``1/9`` in each of the nine ETFs, restated for every entry month.
+
+    The numbers repeat, but each month's row is still a rebalance instruction: the
+    accounting engine compares them against the *drifted* holdings, so unequal returns
+    between boundaries produce real trades even though the targets did not move. There
+    is no tactical cash, no volatility scaling, no leverage, and no substitution.
+    """
+    months = entry_month_sequence(entry_months)
+    rows = [
+        {
+            "strategy_id": STRATEGY_EQUAL_WEIGHT,
+            "entry_month": month,
+            "ticker": ticker,
+            "weight": EQUAL_WEIGHT,
+        }
+        for month in months
+        for ticker in data.UNIVERSE
+    ]
+    return _typed_targets(rows)
+
+
+def spy_targets(entry_months: Sequence[object]) -> pd.DataFrame:
+    """One row: all of the portfolio in SPY, at the first entry month, once.
+
+    SPY is the market benchmark, so this table deliberately has no monthly rows. A
+    repeated monthly SPY target would read as a rebalance instruction, and buy-and-hold
+    has exactly two trades: this purchase and the terminal sale. Its monthly *reporting*
+    boundaries are a separate, read-only schedule -- see
+    :func:`monthly_reporting_boundaries`.
+    """
+    months = entry_month_sequence(entry_months)
+    return _typed_targets(
+        [
+            {
+                "strategy_id": STRATEGY_SPY,
+                "entry_month": months[0],
+                "ticker": data.BENCHMARK,
+                "weight": 1.0,
+            }
+        ]
+    )
+
+
+# --- calendar-aligned schedules -------------------------------------------
+
+
+def execution_boundaries(targets: pd.DataFrame, *, calendar: pd.DataFrame) -> list[Boundary]:
+    """Turn a targets table into execution boundaries at first-session closes.
+
+    Each month executes at the first exchange session of that month, derived from the
+    pinned calendar, so holidays and early closes are respected and no boundary is
+    inferred from whichever vendor price rows happen to exist. Each month's weights are
+    validated, never normalized.
+    """
+    _require_columns(targets, "targets", TARGETS_COLUMNS)
+    built: list[Boundary] = []
+    for month, group in targets.groupby("entry_month", sort=True):
+        label = features.month_label(month)
+        weights = {str(row.ticker): float(row.weight) for row in group.itertuples(index=False)}
+        if len(weights) != len(group):
+            _raise(
+                "targets",
+                "duplicate_key",
+                "key (strategy_id, ticker, entry_month) is duplicated in the targets table",
+                (_month_id(label),),
+            )
+        _check_weight_sum(list(weights.values()))
+        built.append(
+            Boundary(
+                entry_month=label,
+                session_date=features.decision_timing(calendar, label).entry_session,
+                weights=weights,
+            )
+        )
+    return built
+
+
+def monthly_reporting_boundaries(
+    entry_months: Sequence[object], *, calendar: pd.DataFrame
+) -> list[ReportingBoundary]:
+    """Read-only monthly boundaries at the same first-session closes, trading nothing.
+
+    This is how a buy-and-hold benchmark reports monthly returns without monthly
+    purchases, sales, or fees. Pass the run's entry months *after* the one that was
+    actually traded; an empty sequence yields no reporting boundaries.
+    """
+    months = tuple(entry_months)
+    if not months:
+        return []
+    return [
+        ReportingBoundary(
+            entry_month=month,
+            session_date=features.decision_timing(calendar, month).entry_session,
+        )
+        for month in entry_month_sequence(months)
+    ]
+
+
+def terminal_liquidation_session(
+    entry_months: Sequence[object], *, calendar: pd.DataFrame
+) -> pd.Timestamp:
+    """The first exchange-session close of the month after the last entry month.
+
+    The last cohort is held to its own exit and liquidated there; no cohort is opened
+    at that session.
+    """
+    months = entry_month_sequence(entry_months)
+    return features.decision_timing(calendar, months[-1]).exit_session
+
+
+# --- baseline plans and execution -----------------------------------------
+
+
+@dataclass(frozen=True)
+class BaselinePlan:
+    """Everything one baseline needs to run, with nothing about costs in it yet.
+
+    A plan is the auditable statement of *what* a strategy intends: its targets, the
+    calendar sessions those targets execute on, any read-only reporting boundaries, and
+    the terminal exit. The cost rate is supplied per run, because each scenario funds
+    its own trades and so holds slightly different amounts.
+    """
+
+    strategy_id: str
+    entry_months: tuple[pd.Timestamp, ...]
+    tickers: tuple[str, ...]
+    targets: pd.DataFrame
+    boundaries: tuple[Boundary, ...]
+    reporting: tuple[ReportingBoundary, ...]
+    liquidation_session: pd.Timestamp
+    ranking: pd.DataFrame | None = None
+
+    @property
+    def trade_sessions(self) -> tuple[pd.Timestamp, ...]:
+        """Every session this plan trades on, the terminal liquidation included."""
+        return (*(b.session_date for b in self.boundaries), self.liquidation_session)
+
+
+def momentum_plan(
+    feature_table: pd.DataFrame,
+    *,
+    calendar: pd.DataFrame,
+    entry_months: Sequence[object],
+    top_k: int = TOP_K,
+) -> BaselinePlan:
+    """Plan momentum top-three over an explicit list of entry months.
+
+    The features table must carry the calendar's own cutoff, entry session, and
+    execution instant for each of those months, and must not carry a label or any other
+    future-dependent column. Months outside ``entry_months`` are ignored; a month
+    missing from the table is an error.
+    """
+    months = entry_month_sequence(entry_months)
+    scores = momentum_scores(feature_table)
+    chosen = set(months)
+    window = feature_table.loc[
+        [features.month_label(value) in chosen for value in feature_table["entry_month"]]
+    ]
+    absent = tuple(_month_id(month) for month in months if month not in set(scores["entry_month"]))
+    if absent:
+        _raise(
+            "targets",
+            "missing_entry_month",
+            "the features table has no cohort for an entry month the run requires",
+            absent[:8],
+        )
+    validate_signal_timing(window, calendar=calendar)
+
+    scores = scores.loc[[month in chosen for month in scores["entry_month"]]]
+    ranking = rank_cross_section(scores, strategy_id=STRATEGY_MOMENTUM, top_k=top_k)
+    targets = targets_from_ranking(ranking)
+    return BaselinePlan(
+        strategy_id=STRATEGY_MOMENTUM,
+        entry_months=months,
+        tickers=data.UNIVERSE,
+        targets=targets,
+        boundaries=tuple(execution_boundaries(targets, calendar=calendar)),
+        reporting=(),
+        liquidation_session=terminal_liquidation_session(months, calendar=calendar),
+        ranking=ranking,
+    )
+
+
+def equal_weight_plan(*, calendar: pd.DataFrame, entry_months: Sequence[object]) -> BaselinePlan:
+    """Plan the fixed equal-weight benchmark over an explicit list of entry months."""
+    months = entry_month_sequence(entry_months)
+    targets = equal_weight_targets(months)
+    return BaselinePlan(
+        strategy_id=STRATEGY_EQUAL_WEIGHT,
+        entry_months=months,
+        tickers=data.UNIVERSE,
+        targets=targets,
+        boundaries=tuple(execution_boundaries(targets, calendar=calendar)),
+        reporting=(),
+        liquidation_session=terminal_liquidation_session(months, calendar=calendar),
+    )
+
+
+def spy_plan(*, calendar: pd.DataFrame, entry_months: Sequence[object]) -> BaselinePlan:
+    """Plan SPY buy-and-hold: one purchase, monthly reporting, one terminal sale.
+
+    The first entry month is the only trading boundary; every later month becomes a
+    read-only :class:`ReportingBoundary`, so the ledger's intervals line up with the
+    monthly strategies while the trade ledger holds exactly two events.
+    """
+    months = entry_month_sequence(entry_months)
+    targets = spy_targets(months)
+    return BaselinePlan(
+        strategy_id=STRATEGY_SPY,
+        entry_months=months,
+        tickers=(data.BENCHMARK,),
+        targets=targets,
+        boundaries=tuple(execution_boundaries(targets, calendar=calendar)),
+        reporting=tuple(monthly_reporting_boundaries(months[1:], calendar=calendar)),
+        liquidation_session=terminal_liquidation_session(months, calendar=calendar),
+    )
+
+
+def run_baseline(
+    plan: BaselinePlan,
+    prices: pd.DataFrame,
+    *,
+    calendar: pd.DataFrame,
+    cost_rate: float,
+    initial_cash: float = DEFAULT_INITIAL_CASH,
+    risk_free: pd.DataFrame | None = None,
+) -> Ledger:
+    """Run one plan at one cost rate through the shared accounting engine.
+
+    This adds no accounting of its own: it selects the plan's own tickers from the
+    price table and hands the boundaries to :func:`run_ledger`, which solves every
+    trade, funds every fee from inside the portfolio, and reconciles the result.
+    """
+    _require_columns(prices, "daily_prices", ("ticker",))
+    priced = set(prices["ticker"])
+    absent = tuple(ticker for ticker in plan.tickers if ticker not in priced)
+    if absent:
+        _raise(
+            "daily_prices",
+            "missing_ticker",
+            f"the price table does not price every ticker {plan.strategy_id} holds",
+            absent,
+        )
+    window = prices.loc[[ticker in set(plan.tickers) for ticker in prices["ticker"]]]
+    return run_ledger(
+        window,
+        calendar=calendar,
+        boundaries=list(plan.boundaries),
+        reporting_boundaries=list(plan.reporting),
+        liquidation_session=plan.liquidation_session,
+        cost_rate=cost_rate,
+        initial_cash=initial_cash,
+        strategy_id=plan.strategy_id,
+        risk_free=risk_free,
+    )
+
+
+def run_cost_scenarios(
+    plan: BaselinePlan,
+    prices: pd.DataFrame,
+    *,
+    calendar: pd.DataFrame,
+    cost_rates: Sequence[float] = COST_SCENARIOS,
+    initial_cash: float = DEFAULT_INITIAL_CASH,
+    risk_free: pd.DataFrame | None = None,
+) -> dict[float, Ledger]:
+    """Run one plan independently at each cost rate, keyed by rate.
+
+    Each scenario is a separate self-financing ledger over the same targets and the
+    same boundaries, because a fee changes what the portfolio can afford to hold: the
+    0 bps run is not the 10 bps run plus a constant, and a net result is never the
+    gross curve minus a drag.
+    """
+    rates = [float(rate) for rate in cost_rates]
+    if not rates:
+        _raise("portfolio", "no_cost_scenarios", "at least one cost rate is required")
+    repeated = sorted({f"{rate:.10g}" for rate in rates if rates.count(rate) > 1})
+    if repeated:
+        _raise(
+            "portfolio",
+            "duplicate_cost_rate",
+            "a cost rate appears twice; each scenario keeps its own ledger",
+            tuple(repeated),
+        )
+    return {
+        rate: run_baseline(
+            plan,
+            prices,
+            calendar=calendar,
+            cost_rate=rate,
+            initial_cash=initial_cash,
+            risk_free=risk_free,
+        )
+        for rate in rates
+    }
+
+
+def aligned_interval_returns(ledgers: Sequence[Ledger]) -> pd.DataFrame:
+    """Stack several ledgers' interval returns after checking they share boundaries.
+
+    Comparability is a property to verify, not to assume: every ledger must report the
+    same entry months on the same entry and exit sessions and instants, which is what
+    makes SPY's read-only monthly intervals line up with a monthly strategy's traded
+    ones. No metric is computed here -- Sharpe, information ratio, and the rest are
+    STR-012's.
+    """
+    if not ledgers:
+        _raise("interval_returns", "no_ledgers", "at least one ledger is required")
+    shape = ("entry_month", "entry_session", "exit_session", "entry_at", "exit_at")
+    first = ledgers[0].interval_returns
+    reference = first[list(shape)].reset_index(drop=True)
+    for ledger in ledgers[1:]:
+        candidate = ledger.interval_returns[list(shape)].reset_index(drop=True)
+        if not candidate.equals(reference):
+            _raise(
+                "interval_returns",
+                "interval_misalignment",
+                (
+                    "every strategy must report the same monthly boundaries to be "
+                    f"comparable; {ledger.strategy_id} at {ledger.cost_rate:.10g} does not "
+                    f"match {ledgers[0].strategy_id} at {ledgers[0].cost_rate:.10g}"
+                ),
+            )
+    stacked = pd.concat([ledger.interval_returns for ledger in ledgers], ignore_index=True)
+    return stacked.sort_values(
+        ["entry_month", "strategy_id", "cost_rate"], kind="stable"
+    ).reset_index(drop=True)
+
+
+# --- typed target tables --------------------------------------------------
+
+
+def _typed_scores(rows: Sequence[Mapping[str, object]]) -> pd.DataFrame:
+    return _typed(
+        rows,
+        SCORES_COLUMNS,
+        identifiers=("ticker",),
+        sessions=("entry_month",),
+        floats=("score",),
+        sort=("entry_month", "ticker"),
+    )
+
+
+def _typed_ranking(rows: Sequence[Mapping[str, object]]) -> pd.DataFrame:
+    frame = _typed(
+        rows,
+        RANKING_COLUMNS,
+        identifiers=("strategy_id", "ticker"),
+        sessions=("entry_month",),
+        floats=("score",),
+        booleans=("selected",),
+        sort=("strategy_id", "entry_month", "rank"),
+    )
+    frame["rank"] = frame["rank"].astype("int64")
+    return frame
+
+
+def _typed_targets(rows: Sequence[Mapping[str, object]]) -> pd.DataFrame:
+    return _typed(
+        rows,
+        TARGETS_COLUMNS,
+        identifiers=("strategy_id", "ticker"),
+        sessions=("entry_month",),
+        floats=("weight",),
+        sort=TARGETS_SORT,
     )

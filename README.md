@@ -6,9 +6,9 @@ The MVP is an offline Python research pipeline for nine established US sector ET
 
 ## Status
 
-STR-000 received conditional design approval. STR-001 through STR-006 passed review and are merged into `main`. STR-007 is implemented on a dedicated feature branch under explicit owner authorization and awaits Codex's independent review and owner-approved merge.
+STR-000 received conditional design approval. STR-001 through STR-007 passed review and are merged into `main`. STR-008 is implemented on a dedicated feature branch under explicit owner authorization and awaits Codex's independent review and owner-approved merge.
 
-STR-005 added the six backward-looking features and the separate execution-aligned labels, and STR-006 added chronological monthly groups and strict label eligibility. STR-007 adds the exact self-financing portfolio accounting engine. No model, ranking, strategy, backtest, or metric logic is implemented, and no final holdout performance has been evaluated.
+STR-005 added the six backward-looking features and the separate execution-aligned labels, STR-006 added chronological monthly groups and strict label eligibility, and STR-007 added the exact self-financing portfolio accounting engine. STR-008 adds the three baseline strategies -- momentum top-three, equal-weight nine, and SPY buy-and-hold -- as target tables and ledgers that run through that same engine. No learned model, no performance metric, and no backtest report is implemented, and no final holdout performance has been evaluated.
 
 ## Design and workflow
 
@@ -27,6 +27,7 @@ STR-005 added the six backward-looking features and the separate execution-align
 - [STR-005: six factors and execution-aligned labels ticket](docs/tickets/STR-005.md)
 - [STR-006: chronological groups and label eligibility ticket](docs/tickets/STR-006.md)
 - [STR-007: exact self-financing portfolio engine ticket](docs/tickets/STR-007.md)
+- [STR-008: momentum and benchmark strategies ticket](docs/tickets/STR-008.md)
 
 [AGENTS.md](AGENTS.md) defines shared authority and engineering rules. [CLAUDE.md](CLAUDE.md) defines the application implementer's workflow. Codex owns architecture documentation and independent implementation review; Claude Code owns STR-002 onward application implementation. The owner approves scope, research decisions, and merges.
 
@@ -144,7 +145,7 @@ This module computes eligibility and returns inputs. It evaluates no model, no p
 
 ## Self-financing portfolio accounting
 
-[src/strata/portfolio.py](src/strata/portfolio.py) implements [docs/portfolio_accounting.md](docs/portfolio_accounting.md) as written: the `portfolio.py` module contract of marking holdings to daily adjusted closes, solving post-cost target weights, funding every fee from inside the portfolio, and keeping a reconciliable ledger. It fits no model, ranks no score, chooses no target, and computes no performance metric.
+[src/strata/portfolio.py](src/strata/portfolio.py) implements [docs/portfolio_accounting.md](docs/portfolio_accounting.md) as written: the half of the `portfolio.py` module contract that marks holdings to daily adjusted closes, solves post-cost target weights, funds every fee from inside the portfolio, and keeps a reconciliable ledger. The engine fits no model and computes no performance metric, and it knows nothing of momentum, benchmarks, or where a weight came from — ranking and target construction are [below](#baseline-strategies).
 
 ### The exact rebalance equation
 
@@ -178,7 +179,9 @@ Targets are always compared against **drifted current holdings**, never against 
 3. other sessions only mark: no target reset, no fee, and weight drift is preserved until the next scheduled boundary;
 4. the terminal session marks, sells everything to cash, and opens nothing.
 
-A `Boundary(entry_month, session_date, weights)` is the engine's only schedule input, so a caller with no monthly trading — a buy-and-hold benchmark — supplies exactly one boundary. An execution session must be a real calendar session; a missing session or price is an error, never forward-filled, and the adjusted-close proxy is never also credited with dividend cash.
+A `Boundary(entry_month, session_date, weights)` is the engine's trading schedule, so a caller with no monthly trading — a buy-and-hold benchmark — supplies exactly one boundary. An execution session must be a real calendar session; a missing session or price is an error, never forward-filled, and the adjusted-close proxy is never also credited with dividend cash.
+
+`reporting_boundaries` is an optional second schedule of `ReportingBoundary(entry_month, session_date)`, for a strategy whose reporting cadence is finer than its trading cadence. Each one opens an `interval_returns` row at that session **without** trading: the session stays an ordinary `mark`, carries no fee, resets no target, and appears in no trade. Supplying none — the default — leaves exactly one interval per trading boundary, which is what a monthly strategy wants. The engine refuses a reporting boundary that falls on an execution boundary, outside the held window, twice, or out of month order, so a report can never be mistaken for a trade.
 
 ### Ledger outputs
 
@@ -214,7 +217,93 @@ A risk-free table passed here is **expected to have already passed STR-003 valid
 
 `Ledger.total_fees` reports dollars actually paid, which is **not** the same quantity as the gap between a net run's terminal wealth and the gross run's. The dollars paid out also stop earning, so the gap depends on the returns that follow each fee and can be either larger or smaller than the fees themselves: larger on a rising path, where the fee forgoes gains, and smaller on a falling one, where it forgoes losses. Neither ordering may be assumed, and the difference between two runs is never a restatement of what was paid.
 
-This module evaluates no strategy and reads no holdout outcome. Ranking, momentum, equal-weight and SPY orchestration are STR-008's; the reserved 2018-2025 cohorts remain unevaluated.
+The engine reads no holdout outcome and reports no performance figure. The three baselines that drive it are [below](#baseline-strategies); the reserved 2018-2025 cohorts remain unevaluated.
+
+## Baseline strategies
+
+[src/strata/portfolio.py](src/strata/portfolio.py) also implements the three baselines the protocol fixes. They are ranking and bookkeeping only: the ranking and target functions are pure table transformations that know nothing of fees, NAV, or the solver, and every trade they imply is priced by the one accounting engine [above](#self-financing-portfolio-accounting). There is no second solver, and no cost adjustment is ever subtracted from a gross return.
+
+| Strategy | `strategy_id` | Definition |
+|---|---|---|
+| Momentum top-three | `momentum_top3` | Rank the nine ETFs by `mom_12_skip1` descending, break exact ties by ascending ticker, hold the top three at `1/3` each and the other six at zero, restated every month |
+| Equal-weight nine | `equal_weight_nine` | All nine ETFs at `1/9`, restated every month |
+| SPY buy-and-hold | `spy_buy_and_hold` | One fully funded purchase of SPY, daily marking, no monthly trade, one terminal sale |
+
+SPY is the market benchmark. It is never a tenth ranking candidate: it has no features, no score, and a cohort containing it is refused by name.
+
+### Target generation
+
+```python
+scores  = portfolio.momentum_scores(features_table)                 # entry_month, ticker, score
+ranking = portfolio.rank_cross_section(scores, strategy_id=portfolio.STRATEGY_MOMENTUM)
+targets = portfolio.targets_from_ranking(ranking)                   # or momentum_targets(features_table)
+
+targets = portfolio.equal_weight_targets(entry_months)
+targets = portfolio.spy_targets(entry_months)
+```
+
+`momentum_scores` reads `mom_12_skip1` as STR-005 computed it and recomputes nothing; `MOMENTUM_SCORE_COLUMN` names it once, so there is exactly one momentum window in the implementation. It refuses a frame carrying any future-dependent column — a label, a forward return, an exit timestamp — so a ranking decision cannot depend on information the cutoff had not produced; it refuses a month that is incomplete, duplicated, substituted, or holds a nonfinite score; and it refuses a month whose signal does not precede its own execution.
+
+`rank_cross_section` sorts by `(-score, ticker)` and nothing else. Because a ticker appears once per month that key is unique, so **the input's row order cannot change the ranking or the selection**. It is the shared allocation rule the protocol gives momentum and, later, Ridge: the same top-three rule applied to whichever score table is supplied. `targets_from_ranking` then assigns `1/k` to each selected ETF and zero to the rest, and validates that each month's weights sum to one — they are never normalized to make that true.
+
+### Execution schedule
+
+```python
+plan = portfolio.momentum_plan(features_table, calendar=calendar, entry_months=months)
+plan = portfolio.equal_weight_plan(calendar=calendar, entry_months=months)
+plan = portfolio.spy_plan(calendar=calendar, entry_months=months)
+```
+
+A `BaselinePlan` states what a strategy intends, before any cost rate is chosen: its `targets`, the `boundaries` those targets execute on, any read-only `reporting` boundaries, the `liquidation_session`, and for a ranking strategy its `ranking` audit table. Every date comes from the pinned XNYS calendar through `features.decision_timing`, never from whichever vendor price rows exist:
+
+- signal cutoff: 18:00 America/New_York on the last exchange session of the preceding month;
+- entry: the first exchange-session close of the entry month;
+- internal rebalance or exit: the first exchange-session close of the following month, so existing positions earn the execution session's return before any trade;
+- terminal exit: the first exchange-session close of the month after the last entry month, where the final cohort is liquidated and nothing is opened.
+
+`momentum_plan` additionally requires the features table to carry the calendar's **own** cutoff, entry session, and execution instant for every month it runs, so a table whose timestamps disagree is refused rather than ranked on information that was unavailable.
+
+`entry_months` is always explicit; there is no default window, so nothing here opens the reserved holdout by itself. The months must be consecutive, ascending, and unique: a continuous portfolio holds through every month of its window, and a gap is an error rather than a silently shortened evaluation. Development is therefore one continuous portfolio from the January 2010 entry to the January 2018 exit, with no reset at the 2012, 2014, or 2016 reporting-block boundaries — those are reporting labels, not new portfolios. The final window starts independently in cash and inherits no development position.
+
+```python
+ledger   = portfolio.run_baseline(plan, prices, calendar=calendar, cost_rate=0.0010)
+ledgers  = portfolio.run_cost_scenarios(plan, prices, calendar=calendar)   # 0, 5, 10, 25 bps
+combined = portfolio.aligned_interval_returns(list(ledgers.values()))
+```
+
+`run_baseline` selects the plan's own tickers from the price table and hands the schedule to `run_ledger`; it adds no accounting of its own. `run_cost_scenarios` runs each predefined rate as an independent self-financing ledger over the same targets and boundaries, because a fee changes what the portfolio can afford to hold. `aligned_interval_returns` stacks several ledgers' monthly traces **after** checking they report the same months on the same sessions — comparability is verified, not assumed — and computes no metric.
+
+### SPY reports monthly without trading monthly
+
+SPY's `targets` table holds exactly one row: all of the portfolio in SPY at the first entry month. A repeated monthly SPY target would read as a rebalance instruction, which it is not.
+
+Monthly comparability instead comes from a separate, read-only schedule. `spy_plan` makes the first entry month the only trading boundary and turns every later month into a `ReportingBoundary` at that month's first-session close. Each one opens an interval without a trade, a fee, or a target reset, so SPY's `interval_returns` carry the same entry months, entry sessions, and exit sessions as the monthly strategies while its `trades` table holds exactly two rows. Attribution is unchanged: the entry cost belongs to the first interval, no internal fee exists, the terminal liquidation fee belongs to the final interval, and the monthly returns still compound to `final_cash / initial_cash`. This was added as an optional second argument to `run_ledger`; omitting it reproduces STR-007's behavior exactly.
+
+### Output schemas
+
+| Table | Key | What it records |
+|---|---|---|
+| scores | entry_month, ticker | the ranking input: one finite score per candidate per month |
+| ranking | strategy_id, entry_month, ticker | `score`, `rank` (1 is best), `selected` — the audit trail of how the targets were chosen |
+| targets | strategy_id, ticker, entry_month | `weight >= 0`, all nine candidate rows including the zeros, summing to one for an invested portfolio, with the tie order documented above |
+
+Ledger outputs are the engine's five tables, unchanged, keyed by `strategy_id` and `cost_rate`. Rows are sorted chronologically then by ticker for reading; the keys above are the data dictionary's.
+
+### Synthetic reproduction
+
+```
+uv run --locked --offline pytest tests/unit/test_baselines.py -q
+```
+
+Seventy offline tests drive the baselines on committed synthetic fixtures with independently derived expectations: the entry equation for nine and for three holdings, a complete-replacement chain of `V0 (1-c)^3 / (1+c)^3`, a flat SPY round trip of `V0 (1-c)/(1+c)`, a `+10%` single interval of `1.10 (1-c)/(1+c) - 1`, and an equal-weight drift boundary solved by hand from the rebalance equation for a stated buy/sell pattern whose self-consistency the test then checks. Ranking is tested against score vectors whose winners can be read off by eye, including a three-way tie across the selection boundary.
+
+### Known limitations
+
+- These are baselines, not findings. Nothing here computes a return statistic, and no claim about any strategy's performance or superiority follows from running it. Rank IC, Sharpe, information ratio, drawdown, and the report are STR-012's.
+- Momentum ranks one fixed feature with no model, no tuning, and no alternative window. Ridge is STR-009's and experiment orchestration is STR-011's; neither is implemented.
+- A monthly SPY reporting boundary carries the `mark` event type in `daily_nav`, like any other non-trading session. Which sessions were reporting boundaries is recoverable from `interval_returns.entry_session`, not from a distinct event type; no new event type was introduced, because nothing happened to the portfolio there.
+- `aligned_interval_returns` checks that boundaries match. It cannot check that two runs used the same prices or the same initial cash beyond what the ledgers themselves record.
+- The reserved 2018-2025 holdout is not evaluated. One synthetic fixture uses calendar dates in that window to show that an independently started portfolio begins in cash; its prices are synthetic and no real holdout price, return, or outcome is read anywhere in the suite.
 
 ## Explicit data acquisition
 
