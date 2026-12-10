@@ -43,6 +43,7 @@ by the boundaries, targets, prices, and cost rate its caller supplies.
 from __future__ import annotations
 
 import math
+import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
@@ -63,11 +64,37 @@ PRIMARY_COST_RATE = 0.0010
 COST_SCENARIOS: tuple[float, ...] = (0.0, 0.0005, 0.0010, 0.0025)
 
 # Conservation tolerance from the accounting contract: 1e-12 * max(V_minus, 1).
+# Applied at each event's own NAV, never once at the run's largest NAV, so a large
+# opening or closing portfolio cannot hide an unacceptable error at a small boundary.
 CONSERVATION_TOLERANCE_SCALE = 1e-12
 
-# Target weights are supplied, never normalized here. This allows only the rounding a
-# sum of a few fractions accumulates, not a materially wrong allocation.
-WEIGHT_SUM_TOLERANCE = 1e-9
+# Target weights are supplied, never normalized here, so a sum that misses 1 by eps
+# leaves eps * V_plus of cash behind: the weight tolerance has to be tight enough that
+# an accepted sum cannot by itself break cash conservation. A sum off by eps costs
+# eps * V against a tolerance of 1e-12 * max(V, 1), so any eps at or below 1e-13 keeps
+# a tenfold margin at every NAV, while ordinary float sums -- nine copies of 1/9, three
+# of 1/3 -- miss 1 by about 1e-16 and pass with room to spare.
+WEIGHT_SUM_TOLERANCE = 1e-13
+
+_EPSILON = sys.float_info.epsilon
+
+# Slack, in ulps of the segment's own magnitude, for deciding whether a solved root
+# lies in the segment that produced it.
+_SEGMENT_SLACK_ULPS = 8.0
+
+# How far a root may move when re-derived from its own buy/sell pattern, in ulps of
+# the root's own magnitude divided by the segment slope. Scaled to the root rather than
+# to NAV: near the cost limit the root can be many orders below NAV, and a NAV-scaled
+# check would accept a value wrong by orders of magnitude.
+_ROOT_ACCURACY_ULPS = 64.0
+
+# How many ulps of the target weights' own magnitude the equation's slope must exceed
+# for the root to be determined by the inputs at all.
+_CONDITION_ULPS = 8.0
+
+# Halvings available to the fallback bisection: more than enough to exhaust a double's
+# mantissa over any bracket.
+_BISECTION_STEPS = 200
 
 # What happened at a session's close, after its holdings were marked.
 EVENT_ENTRY = "entry"
@@ -168,6 +195,12 @@ class RebalanceSolution:
     what the fee is charged on. ``root_residual`` is the solved equation's residual and
     ``cash_residual`` is what cash remains after funding the trades and the fee; both
     should be zero within :func:`tolerance`.
+
+    ``slope`` is how well conditioned the solve was: the smallest slope the equation
+    has at or beside the root, which is at least ``1 - c``. It is reported because the
+    residual cannot speak for the root's accuracy -- the residual is the slope times
+    the root's error, so a small slope makes a small residual cheap -- while
+    :attr:`root_accuracy_bound` turns the slope into the accuracy actually claimed.
     """
 
     pre_nav: float
@@ -181,6 +214,7 @@ class RebalanceSolution:
     traded_notional: float
     fee: float
     cost_rate: float
+    slope: float
     root_residual: float
     cash_residual: float
     event_type: str
@@ -200,25 +234,139 @@ class RebalanceSolution:
         """Explicitly one half of :attr:`traded_notional_ratio`."""
         return 0.5 * self.traded_notional_ratio
 
+    @property
+    def root_accuracy_bound(self) -> float:
+        """How far the post-cost NAV may be from the exact root, in dollars.
+
+        One ulp of uncertainty in the inputs moves the root by ``1 / slope`` ulps, so
+        this is the accuracy double precision can deliver for this solve. At the
+        protocol's cost rates the slope is near 1 and the bound is a few parts in
+        1e11 of NAV; it widens only as the cost rate approaches 1.
+        """
+        return _ROOT_ACCURACY_ULPS * _EPSILON * max(abs(self.post_nav), 1.0) / self.slope
+
 
 def _equation_residual(
     post_nav: float, values: Sequence[float], weights: Sequence[float], pre_nav: float, cost: float
 ) -> float:
-    """``V + c * sum |w_i V - v_i| - V_minus``, the function whose root is sought."""
-    traded = sum(abs(weight * post_nav - value) for value, weight in zip(values, weights))
-    return post_nav + cost * traded - pre_nav
+    """``V + c * sum |w_i V - v_i| - V_minus``, the function whose root is sought.
+
+    Summed with :func:`math.fsum`, so the only error is in the terms themselves. Note
+    what this residual can and cannot show: its slope in ``V`` is at least ``1 - c``,
+    so near the cost limit a materially wrong root still produces a small residual.
+    Root accuracy is therefore checked separately, by :func:`_root_disagreement`.
+    """
+    traded = math.fsum(abs(weight * post_nav - value) for value, weight in zip(values, weights))
+    return math.fsum((post_nav, cost * traded, -pre_nav))
+
+
+def _segment_terms(
+    values: Sequence[float],
+    weights: Sequence[float],
+    cash: float,
+    cost: float,
+    pivot: float,
+) -> tuple[float, float]:
+    """Solve the linear segment whose buy/sell pattern is the one holding at ``pivot``.
+
+    With ``B`` the assets being bought at ``pivot`` and ``S`` those being sold, the
+    equation is linear and rearranges without a single subtraction of nearly equal
+    quantities::
+
+        V = [cash + (1 + c) * sum_B v_i + (1 - c) * sum_S v_i]
+            / [(1 - c * sum_S w_i) + c * sum_B w_i]
+
+    Both lines accumulate only nonnegative terms. ``1 - c`` and ``1 - c * W_S`` are
+    exact in binary floating point whenever their operands are within a factor of two,
+    which is where the cost limit lives, so the quotient carries a relative error of a
+    few ulps however small the root is. The earlier arrangement -- ``(V_minus - c *
+    (sold - bought)) / (1 + c * (W_B - W_S))`` -- is algebraically identical but
+    subtracts two values that converge as ``c`` approaches 1, losing every significant
+    digit of the numerator there while the denominator shrinks towards ``1 - c``.
+
+    Both lines are accumulated per asset with :func:`math.fsum`, which sums exactly, so
+    the only error is one rounding per product. Collapsing the weights into a sum first
+    would round twice and, where the denominator is small, that rounding is amplified.
+
+    Returns the root and the segment's slope. The slope is the denominator, and it is
+    what the caller needs to judge the root: it is the factor by which any uncertainty
+    in the inputs is amplified into the answer.
+    """
+    numerator = math.fsum(
+        [
+            cash,
+            *(
+                (1.0 + cost) * value if weight * pivot >= value else (1.0 - cost) * value
+                for value, weight in zip(values, weights)
+            ),
+        ]
+    )
+    slope = math.fsum(
+        [
+            1.0,
+            *(
+                cost * weight if weight * pivot >= value else -cost * weight
+                for value, weight in zip(values, weights)
+            ),
+        ]
+    )
+    return numerator / slope, slope
+
+
+def _segment_root(
+    values: Sequence[float],
+    weights: Sequence[float],
+    cash: float,
+    cost: float,
+    pivot: float,
+) -> float:
+    """The root alone of :func:`_segment_terms`."""
+    return _segment_terms(values, weights, cash, cost, pivot)[0]
+
+
+def _bisect_root(
+    values: Sequence[float], weights: Sequence[float], pre_nav: float, cost: float
+) -> float:
+    """Narrowly scoped fallback: halve ``[0, V_minus]`` on the residual's sign.
+
+    Only reached when no segment's closed-form root lies in that segment, which the
+    monotonicity argument says cannot happen in exact arithmetic. Deterministic and
+    bounded: it halves until the interval can no longer be halved. Its result is
+    verified like any other before it is returned to a caller.
+    """
+    lower, upper = 0.0, pre_nav
+    for _ in range(_BISECTION_STEPS):
+        midpoint = 0.5 * (lower + upper)
+        if not lower < midpoint < upper:
+            break
+        if _equation_residual(midpoint, values, weights, pre_nav, cost) < 0.0:
+            lower = midpoint
+        else:
+            upper = midpoint
+    return 0.5 * (lower + upper)
 
 
 def _solve_post_cost_nav(
-    values: Sequence[float], weights: Sequence[float], pre_nav: float, cost: float
+    values: Sequence[float],
+    weights: Sequence[float],
+    cash: float,
+    pre_nav: float,
+    cost: float,
 ) -> float:
-    """Return the exact root of the post-cost NAV equation on ``[0, pre_nav]``.
+    """Return the root of the post-cost NAV equation on ``[0, V_minus]``.
 
     The equation is piecewise linear in ``V``, bending only where an asset switches
     between being bought and being sold, at ``V = v_i / w_i``. Those breakpoints are
-    enumerated, the bracketing segment is found by evaluating the residual at them, and
-    that segment is solved in closed form. The result is exact rather than iterated to
-    a tolerance, and deterministic: no search order, no starting guess, no optimizer.
+    enumerated in order and each segment is solved in closed form by
+    :func:`_segment_root`; the root of the segment it actually lies in is the root of
+    the whole equation, which is the criterion used to choose it. The result is solved
+    rather than iterated to a tolerance, and deterministic: no search order, no
+    starting guess, no optimizer.
+
+    Containment is tested with a few ulps of slack, because a root sitting exactly on a
+    breakpoint may be computed a bit either side of it. The returned value is never
+    clamped into a segment: a root a few ulps outside its segment *is* that breakpoint,
+    and moving it would report a number the equation did not give.
     """
     if cost == 0.0:
         # The fee term vanishes and the equation collapses to V = V_minus.
@@ -234,38 +382,13 @@ def _solve_post_cost_nav(
     points = [0.0, *breakpoints, pre_nav]
 
     for lower, upper in zip(points, points[1:]):
-        if (
-            _equation_residual(lower, values, weights, pre_nav, cost) <= 0.0
-            and _equation_residual(upper, values, weights, pre_nav, cost) >= 0.0
-        ):
-            # Inside this segment every asset's trade keeps one sign, so the residual
-            # is a line; take the signs at the midpoint, where none is ambiguous.
-            midpoint = 0.5 * (lower + upper)
-            buy_weight = sum(
-                weight for value, weight in zip(values, weights) if weight * midpoint >= value
-            )
-            sell_weight = sum(
-                weight for value, weight in zip(values, weights) if weight * midpoint < value
-            )
-            bought = sum(
-                value for value, weight in zip(values, weights) if weight * midpoint >= value
-            )
-            sold = sum(value for value, weight in zip(values, weights) if weight * midpoint < value)
-            slope = 1.0 + cost * (buy_weight - sell_weight)
-            intercept = cost * (sold - bought)
-            return (pre_nav - intercept) / slope
-
-    # Unreachable: the residual is continuous, increasing, negative at 0 and
-    # nonnegative at pre_nav, so some segment brackets the root.
-    _raise(  # pragma: no cover - defensive
-        "portfolio",
-        "unbracketed_root",
-        (
-            f"the post-cost NAV equation was not bracketed on [0, {pre_nav}] at cost "
-            f"{cost}; this contradicts the contract's monotonicity argument"
-        ),
-    )
-    raise AssertionError  # pragma: no cover - _raise always raises
+        if not lower < upper:
+            continue
+        root = _segment_root(values, weights, cash, cost, 0.5 * (lower + upper))
+        slack = _SEGMENT_SLACK_ULPS * _EPSILON * max(abs(lower), abs(upper), 1.0)
+        if lower - slack <= root <= upper + slack:
+            return root
+    return _bisect_root(values, weights, pre_nav, cost)
 
 
 def solve_rebalance(
@@ -308,13 +431,69 @@ def solve_rebalance(
             f"pre-trade NAV must be positive to rebalance; it is {pre_nav}",
         )
 
-    post_nav = _solve_post_cost_nav(values, weights, pre_nav, cost_rate)
+    post_nav = _solve_post_cost_nav(values, weights, cash_before, pre_nav, cost_rate)
     trades = [weight * post_nav - value for value, weight in zip(values, weights)]
     traded_notional = math.fsum(abs(trade) for trade in trades)
     fee = cost_rate * traded_notional
     post_values = [weight * post_nav for weight in weights]
     cash_after = cash_before - math.fsum(trades) - fee
     root_residual = _equation_residual(post_nav, values, weights, pre_nav, cost_rate)
+
+    # Accuracy of the value, checked before conservation of the dollars. Near the cost
+    # limit the equation's slope falls towards 1 - c, so a root wrong by orders of
+    # magnitude still satisfies the equation to well within the conservation tolerance.
+    # Neither of the two gates below can be replaced by the residual.
+    restated, _ = _segment_terms(values, weights, cash_before, cost_rate, post_nav)
+    total_weight = math.fsum(weights)
+
+    # Gate one: conditioning. The slope is what amplifies input uncertainty into the
+    # root, and the weights are themselves only known to about one ulp. Once the slope
+    # falls to that noise floor the root is no longer determined by the inputs at all,
+    # whichever value the arithmetic happens to produce. The slopes just either side of
+    # the root are checked too: a root sitting on a breakpoint has a kink under it, and
+    # there the branch below can be at the noise floor while the branch above is not.
+    noise_floor = _CONDITION_ULPS * _EPSILON * max(total_weight, 1.0)
+    reach = _SEGMENT_SLACK_ULPS * _EPSILON * max(abs(post_nav), 1.0)
+    adjacent = (
+        max(post_nav - reach, 0.0),
+        post_nav,
+        min(post_nav + reach, pre_nav),
+    )
+    conditioning = min(
+        _segment_terms(values, weights, cash_before, cost_rate, pivot)[1] for pivot in adjacent
+    )
+    if conditioning <= noise_floor:
+        _raise(
+            "portfolio",
+            "root_not_representable",
+            (
+                f"at cost rate {cost_rate!r} the equation's slope at or beside the root is "
+                f"{conditioning!r}, at or below the {noise_floor!r} noise floor of the "
+                "target weights themselves, so the post-cost NAV is not determined by "
+                "these inputs in double precision. No value is returned rather than a "
+                "misleading one"
+            ),
+        )
+
+    # Gate two: self-consistency, allowing for that conditioning. The true root is a
+    # fixed point -- solving the segment the root itself lies in must return it -- so a
+    # root taken from the wrong segment does not come back. The slope sets how far a
+    # correct root may legitimately move.
+    disagreement = abs(restated - post_nav)
+    accuracy_limit = _ROOT_ACCURACY_ULPS * _EPSILON * max(abs(post_nav), 1.0) / conditioning
+    if disagreement > accuracy_limit:
+        _raise(
+            "portfolio",
+            "root_not_representable",
+            (
+                f"the post-cost NAV {post_nav!r} does not re-derive from its own buy/sell "
+                f"pattern: it moves to {restated!r}, by {disagreement!r}, above the "
+                f"{accuracy_limit!r} a slope of {conditioning!r} permits. At cost rate "
+                f"{cost_rate!r} on a pre-trade NAV of {pre_nav!r} the root is not "
+                "representable to the accuracy this contract requires, so no value is "
+                "returned rather than a misleading one"
+            ),
+        )
 
     limit = tolerance(pre_nav)
     if abs(root_residual) > limit:
@@ -323,7 +502,7 @@ def solve_rebalance(
             "root_residual",
             (
                 f"the post-cost NAV solution leaves residual {root_residual!r}, above the "
-                f"conservation tolerance {limit!r}"
+                f"conservation tolerance {limit!r} at this event's pre-trade NAV {pre_nav!r}"
             ),
         )
     if abs(cash_after) > limit:
@@ -332,7 +511,8 @@ def solve_rebalance(
             "cash_residual",
             (
                 f"a rebalance must be self-financing and leave no cash; {cash_after!r} "
-                f"remains, above the conservation tolerance {limit!r}"
+                f"remains, above the conservation tolerance {limit!r} at this event's "
+                f"pre-trade NAV {pre_nav!r}"
             ),
         )
     if any(value < 0.0 for value in post_values):
@@ -354,6 +534,7 @@ def solve_rebalance(
         traded_notional=traded_notional,
         fee=fee,
         cost_rate=cost_rate,
+        slope=conditioning,
         root_residual=root_residual,
         cash_residual=cash_after,
         event_type=event_type,
@@ -402,6 +583,7 @@ def solve_liquidation(
         traded_notional=traded_notional,
         fee=fee,
         cost_rate=cost_rate,
+        slope=1.0,
         root_residual=conservation,
         cash_residual=conservation,
         event_type=EVENT_LIQUIDATION,
@@ -638,7 +820,10 @@ class Ledger:
         """Dollars actually paid in fees.
 
         Not the difference between this scenario's terminal wealth and a zero-cost
-        one: fees also forgo the returns the money would have earned.
+        one. The dollars paid out also stop earning, so that difference depends on the
+        returns which follow each fee and may be either larger or smaller than the
+        fees themselves: larger on a rising path, where a fee forgoes gains, smaller on
+        a falling one, where it forgoes losses. Neither ordering holds in general.
         """
         return float(self.cost_events["fee"].sum())
 
@@ -693,7 +878,9 @@ def run_ledger(
 
     ``risk_free`` is optional. When a ``daily_rf`` table is supplied, each interval's
     risk-free holding return is compounded over ``entry < session <= exit``; otherwise
-    that column is left unavailable rather than assumed to be zero.
+    that column is left unavailable, as ``NaN``, rather than assumed to be zero. Such a
+    table is expected to have passed STR-003 validation already: see
+    :func:`_risk_free_rates` for the little this module checks itself.
 
     Raises :class:`DataContractError` for an invalid cost rate, nonpositive initial
     cash, invalid weights, missing or nonpositive prices, a boundary off the calendar,
@@ -801,11 +988,13 @@ def run_ledger(
             )
             values = {ticker: solution.post_values[ticker] for ticker in tickers}
             # A funded rebalance leaves no cash: the contract's B_plus is exactly 0,
-            # verified to within tolerance by the solve, whose measured residual is
+            # verified at this event's own NAV by the solve, whose measured residual is
             # recorded in cost_events.cash_residual. The state continues from the
             # contract's zero so a representation error of a few parts in 1e11 cannot
             # accumulate across boundaries or present itself as borrowed cash. Only
-            # liquidation genuinely ends holding cash.
+            # liquidation genuinely ends holding cash. The cost ledger records the cash
+            # actually carried, so it agrees with the daily table; the measured value
+            # stays available as the residual.
             cash = solution.cash_after if event_type == EVENT_LIQUIDATION else 0.0
             fee = solution.fee
             if event_type != EVENT_LIQUIDATION:
@@ -834,7 +1023,7 @@ def run_ledger(
                     "pre_nav": solution.pre_nav,
                     "post_nav": solution.post_nav,
                     "cash_before": solution.cash_before,
-                    "cash_after": solution.cash_after,
+                    "cash_after": cash,
                     "traded_notional": solution.traded_notional,
                     "traded_notional_ratio": solution.traded_notional_ratio,
                     "half_turnover_ratio": solution.half_turnover_ratio,
@@ -948,9 +1137,14 @@ def _interval_rows(
 def _risk_free_rates(risk_free: pd.DataFrame) -> pd.Series:
     """Return a ``daily_rf`` table as a session-indexed decimal series.
 
-    Only what compounding needs is required here: the two columns, their dtypes,
-    unique sessions, and finite decimal rates above -1. Full coverage validation
-    against the calendar belongs to STR-003's :func:`strata.data.validate_daily_rf`.
+    A table reaching here is expected to have passed STR-003's
+    :func:`strata.data.validate_daily_rf` already. This checks only what compounding
+    reads -- the two columns, their dtypes, unique sessions, and finite decimal rates
+    above -1 -- and :func:`_compound_rf` then requires a rate on every session an
+    interval covers. It does **not** certify the complete ``daily_rf`` contract: it
+    does not test the maximum plausible decimal rate, the source's missing-value
+    sentinels, or coverage outside the run window. It is a guard against misreading a
+    table, not a substitute for validating one.
     """
     missing = tuple(
         column for column in ("session_date", "rf_return") if column not in risk_free.columns
@@ -997,42 +1191,106 @@ def _compound_rf(rates: pd.Series, held: pd.DatetimeIndex) -> float:
     return float(np.prod(1.0 + rates.loc[held].to_numpy())) - 1.0
 
 
-def _check_reconciliation(ledger: Ledger) -> None:
-    """Verify the finished ledger against the contract's conservation requirements."""
-    limit = tolerance(max(ledger.initial_cash, ledger.final_cash))
-    nav = ledger.daily_nav
+def _check_scaled(
+    labels: Sequence[object],
+    residuals: Sequence[float],
+    scales: Sequence[float],
+    *,
+    rule: str,
+    detail: str,
+) -> None:
+    """Check each residual against the contract's tolerance at *its own* scale.
 
-    unfunded = (nav["marked_nav"] - nav["fee"] - nav["post_event_nav"]).abs()
-    if float(unfunded.max()) > limit:
-        _raise(  # pragma: no cover - each solve already enforces this
+    ``1e-12 * max(V, 1)`` is a tolerance per event, not per run. Taking one tolerance
+    from the largest NAV a run reaches would let an error that is unacceptable at a
+    boundary of a few hundred dollars pass because the run opened with a hundred
+    thousand. Diagnostics name the failing event, its scale, its residual, and the
+    tolerance it had to meet.
+    """
+    measured = np.abs(np.asarray(residuals, dtype="float64"))
+    limits = CONSERVATION_TOLERANCE_SCALE * np.maximum(
+        np.abs(np.asarray(scales, dtype="float64")), 1.0
+    )
+    failing = np.flatnonzero(measured > limits)
+    if failing.size:
+        _raise(
             "portfolio",
-            "nav_conservation",
-            (
-                "every session's post-event NAV must be its marked NAV less that session's "
-                f"fee; the largest discrepancy is {float(unfunded.max())!r}"
+            rule,
+            f"{detail}; {failing.size} event(s) exceed the tolerance at their own NAV",
+            tuple(
+                f"{labels[index]}|scale={float(scales[index]):.10g}"
+                f"|residual={float(residuals[index]):+.6e}|tolerance={float(limits[index]):.6e}"
+                for index in failing[:8]
             ),
         )
+
+
+def _check_reconciliation(ledger: Ledger) -> None:
+    """Verify the finished ledger against the contract's conservation requirements.
+
+    Every check is made at the scale of the event it concerns, so a large opening or
+    closing portfolio cannot conceal an unacceptable error at a small boundary.
+    """
+    nav = ledger.daily_nav
+    sessions = [_session_id(value) for value in nav["session_date"]]
+
+    _check_scaled(
+        sessions,
+        (nav["marked_nav"] - nav["fee"] - nav["post_event_nav"]).to_numpy(),
+        nav["marked_nav"].to_numpy(),
+        rule="nav_conservation",
+        detail="every session's post-event NAV must be its marked NAV less that session's fee",
+    )
 
     holdings = ledger.holdings
     summed = (
         holdings.loc[holdings["event_phase"] == PHASE_POST].groupby("session_date")["value"].sum()
     )
-    risky = nav.set_index("session_date")["risky_value"]
-    if float((summed - risky).abs().max()) > limit:
-        _raise(  # pragma: no cover - both are written from one state
-            "portfolio",
-            "holdings_reconciliation",
-            "the holdings ledger does not sum to the daily risky value",
-        )
+    indexed = nav.set_index("session_date")
+    aligned = summed.reindex(indexed.index)
+    _check_scaled(
+        sessions,
+        (aligned - indexed["risky_value"]).to_numpy(),
+        indexed["post_event_nav"].to_numpy(),
+        rule="holdings_reconciliation",
+        detail="the holdings ledger must sum to each session's risky value",
+    )
 
-    if float(ledger.cost_events["root_residual"].abs().max()) > limit:
-        _raise(  # pragma: no cover - each solve already enforces this
-            "portfolio", "root_residual", "a boundary's solver residual exceeds tolerance"
-        )
-    if float(ledger.cost_events["cash_residual"].abs().max()) > limit:
-        _raise(  # pragma: no cover - each solve already enforces this
-            "portfolio", "cash_residual", "a boundary's cash residual exceeds tolerance"
-        )
+    events = ledger.cost_events
+    boundaries = [_session_id(value) for value in events["boundary"]]
+    _check_scaled(
+        boundaries,
+        events["root_residual"].to_numpy(),
+        events["pre_nav"].to_numpy(),
+        rule="root_residual",
+        detail="each boundary's solver residual must hold at that boundary's pre-trade NAV",
+    )
+    _check_scaled(
+        boundaries,
+        events["cash_residual"].to_numpy(),
+        events["pre_nav"].to_numpy(),
+        rule="cash_residual",
+        detail="each boundary's cash residual must hold at that boundary's pre-trade NAV",
+    )
+    _check_scaled(
+        boundaries,
+        (events["pre_nav"] - events["fee"] - events["post_nav"]).to_numpy(),
+        events["pre_nav"].to_numpy(),
+        rule="event_nav_conservation",
+        detail="each boundary's post NAV must be its pre-trade NAV less its fee",
+    )
+
+    # The cash carried forward is the contract's exact zero at a funded rebalance, and
+    # the realized proceeds at liquidation. Either way the cost ledger must agree with
+    # the daily table about it; the measured residual lives in cash_residual.
+    carried = indexed["cash"].reindex(events["boundary"].to_numpy())
+    _check_scaled(
+        boundaries,
+        (events["cash_after"].to_numpy() - carried.to_numpy()),
+        events["pre_nav"].to_numpy(),
+        rule="cash_after_disagreement",
+        detail="each boundary's recorded cash_after must equal the cash the ledger carried",
+    )
 
     if abs(ledger.interval_reconciliation_residual) > tolerance(1.0):
         _raise(  # pragma: no cover - the intervals telescope by construction

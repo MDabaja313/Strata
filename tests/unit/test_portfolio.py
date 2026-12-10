@@ -18,6 +18,9 @@ All offline and deterministic.
 from __future__ import annotations
 
 import math
+import sys
+from dataclasses import replace
+from decimal import Decimal, getcontext
 
 import numpy as np
 import pandas as pd
@@ -25,6 +28,8 @@ import pytest
 from conftest import flat_close, monthly_boundaries, path_close, synthetic_prices
 
 from strata import data, portfolio
+
+getcontext().prec = 60
 
 C = portfolio.PRIMARY_COST_RATE  # 0.0010, the protocol's primary cost scenario
 V0 = portfolio.DEFAULT_INITIAL_CASH  # 100,000
@@ -938,12 +943,39 @@ def test_each_cost_scenario_funds_its_own_trades(portfolio_calendar, first_sessi
     for rate in portfolio.COST_SCENARIOS[1:]:
         net = runs[rate]
         shortfall = gross.final_cash - net.final_cash
-        # Fees paid explain most of the shortfall, never all of it: the money paid out
-        # also stops earning. A constant subtraction would make these equal.
-        assert shortfall > net.total_fees
+        # Fees paid and the terminal wealth gap are different quantities: the dollars
+        # paid out also stop earning, and on this rising path that compounds the gap.
+        # A constant subtraction from the gross curve would make the two equal.
+        assert shortfall != pytest.approx(net.total_fees, rel=1e-6)
         assert net.total_fees > 0.0
         # The funded holdings themselves differ, scenario by scenario.
         assert net.holdings["value"].sum() != gross.holdings["value"].sum()
+
+
+def test_the_wealth_gap_can_be_smaller_than_the_fees_paid(portfolio_calendar, first_sessions):
+    """On a falling path the fees forgo losses, so the gap is *below* fees paid.
+
+    The gap's sign against fees paid depends on the returns that follow each fee, so
+    neither direction may be asserted in general, and the gap is never a restatement
+    of the fees. The same engine shows the opposite ordering on a rising path.
+    """
+    sessions = list(data.session_index(portfolio_calendar))
+    falling = [100.0 * 0.97**position for position in range(len(sessions))]
+    arguments = {
+        "close_fn": path_close(dict.fromkeys(("XLB", "XLE", "XLF", "XLI"), falling)),
+        "schedule": {"2010-01": THIRDS, "2010-02": {"XLB": 0.5, "XLI": 0.5}, "2010-03": THIRDS},
+        "liquidation": first_sessions["2010-04"],
+    }
+    gross = ledger_for(portfolio_calendar, cost_rate=0.0, **arguments)
+    net = ledger_for(portfolio_calendar, cost_rate=C, **arguments)
+
+    gap = gross.final_cash - net.final_cash
+    assert gross.final_cash < V0  # the path really does fall
+    assert net.total_fees > 0.0
+    assert 0.0 < gap < net.total_fees
+    # Each scenario still funds itself exactly, whichever way the gap sits.
+    assert net.max_cash_residual <= portfolio.tolerance(V0)
+    assert net.compounded_interval_return == pytest.approx(net.wealth_return, rel=1e-12)
 
 
 @pytest.mark.parametrize("scale", [0.5, 2.5, 1_000.0])
@@ -1145,3 +1177,490 @@ def test_the_run_window_starts_at_the_first_boundary(portfolio_calendar, first_s
     assert ledger.daily_nav["session_date"].max() == first_sessions["2010-04"]
     assert not (ledger.daily_nav["session_date"] < first_sessions["2010-02"]).any()
     assert ledger.daily_nav.iloc[0]["marked_nav"] == pytest.approx(V0, rel=EXACT)
+
+
+# ===========================================================================
+# Codex review corrections
+# ===========================================================================
+
+
+def decimal_root(values, weights, cash, cost):
+    """An independent 60-digit reference root, by exact piecewise solution.
+
+    Shares no arithmetic with the engine: ``Decimal(float)`` converts each input
+    exactly, the segments are enumerated in Decimal, and containment is decided without
+    slack because at 60 digits there is nothing to round.
+    """
+    v = [Decimal(value) for value in values]
+    w = [Decimal(weight) for weight in weights]
+    purse = Decimal(cash)
+    c = Decimal(cost)
+    pre = purse + sum(v, Decimal(0))
+    points = sorted(
+        {value / weight for value, weight in zip(v, w) if weight > 0 and 0 < value / weight < pre}
+    )
+    for lower, upper in zip([Decimal(0), *points], [*points, pre]):
+        middle = (lower + upper) / 2
+        bought = sum((a for a, b in zip(v, w) if b * middle >= a), Decimal(0))
+        sold = sum((a for a, b in zip(v, w) if b * middle < a), Decimal(0))
+        buy_weight = sum((b for a, b in zip(v, w) if b * middle >= a), Decimal(0))
+        sell_weight = sum((b for a, b in zip(v, w) if b * middle < a), Decimal(0))
+        root = (purse + (1 + c) * bought + (1 - c) * sold) / (
+            (1 - c * sell_weight) + c * buy_weight
+        )
+        if lower <= root <= upper:
+            return root
+    raise AssertionError("the reference found no bracketing segment")
+
+
+# Shapes the contract names, plus the ones the reviewer's probes exercised.
+SOLVER_CASES = {
+    "drift_unchanged_targets": ([40_000.0, 35_000.0, 25_000.0], [1 / 3, 1 / 3, 1 / 3], 0.0),
+    "full_replacement": ([100_000.0, 0.0], [0.0, 1.0], 0.0),
+    "entry_from_cash": ([0.0, 0.0, 0.0], [1 / 3, 1 / 3, 1 / 3], 100_000.0),
+    "partial_overlap": ([40_000.0, 30_000.0, 30_000.0, 0.0], [0.0, 0.5, 0.2, 0.3], 0.0),
+    "root_on_a_breakpoint": ([50.0, 50.0], [0.5, 0.5], 0.0),
+    "equal_breakpoints": ([100.0, 100.0, 100.0], [1 / 3, 1 / 3, 1 / 3], 0.0),
+    "two_equal_breakpoints": ([60.0, 60.0, 30.0], [0.5, 0.5, 0.0], 0.0),
+    "just_below_a_breakpoint": ([50.000000001, 49.999999999], [0.5, 0.5], 0.0),
+    "just_above_a_breakpoint": ([49.999999999, 50.000000001], [0.5, 0.5], 0.0),
+    "tiny_nav": ([1e-4, 2e-4], [0.5, 0.5], 0.0),
+    "huge_nav": ([4e8, 6e8], [0.5, 0.5], 0.0),
+    "nonuniform": ([1.0, 2.0, 3.0, 4.0], [0.1, 0.2, 0.3, 0.4], 0.0),
+}
+
+# Through the protocol's rates, the reviewer's 0.99, and on towards the limit.
+SOLVER_RATES = (
+    0.0,
+    0.0005,
+    0.0010,
+    0.0025,
+    0.25,
+    0.5,
+    0.9,
+    0.99,
+    0.999,
+    0.9999,
+    0.99999,
+    1 - 1e-9,
+    1 - 1e-12,
+    1 - 1e-15,
+    1 - 2**-52,
+    1 - 2**-53,
+)
+
+
+# --- P2-1: the root near the fee limit ------------------------------------
+
+
+@pytest.mark.parametrize("case", sorted(SOLVER_CASES))
+@pytest.mark.parametrize("cost_rate", SOLVER_RATES)
+def test_the_solved_root_matches_a_decimal_reference(case, cost_rate):
+    """Either the root is right to the accuracy claimed, or it is refused outright.
+
+    ``root_accuracy_bound`` is the accuracy double precision can deliver for a solve:
+    an ulp of input uncertainty moves the root by ``1 / slope`` ulps. Asserting against
+    it, rather than against a fixed figure, is what makes this check meaningful at both
+    ends of the cost domain.
+    """
+    values, weights, cash = SOLVER_CASES[case]
+    tickers = [f"T{index}" for index in range(len(values))]
+    reference = decimal_root(values, weights, cash, cost_rate)
+
+    try:
+        solution = portfolio.solve_rebalance(
+            dict(zip(tickers, values)),
+            dict(zip(tickers, weights)),
+            cash=cash,
+            cost_rate=cost_rate,
+        )
+    except data.DataContractError as error:
+        # A refusal is only acceptable as a declared representability limit.
+        assert error.rules == {"portfolio.root_not_representable"}
+        assert cost_rate > 0.999
+        return
+
+    error_dollars = float(abs(Decimal(solution.post_nav) - reference))
+    assert error_dollars <= solution.root_accuracy_bound, (
+        f"{case} at c={cost_rate}: root {solution.post_nav!r} is {error_dollars:.3e} from "
+        f"the reference {float(reference):.17g}, beyond the claimed "
+        f"{solution.root_accuracy_bound:.3e}"
+    )
+    # Conservation holds at this event's own NAV, as well as the value being right.
+    limit = portfolio.tolerance(solution.pre_nav)
+    assert abs(solution.root_residual) <= limit
+    assert abs(solution.cash_residual) <= limit
+    assert solution.slope >= 1.0 - cost_rate - 1e-15
+
+
+@pytest.mark.parametrize("case", sorted(SOLVER_CASES))
+def test_the_protocol_cost_rates_solve_to_near_machine_precision(case):
+    """At the registered scenarios the root is exact to a few parts in 1e11 of NAV."""
+    values, weights, cash = SOLVER_CASES[case]
+    tickers = [f"T{index}" for index in range(len(values))]
+    for cost_rate in portfolio.COST_SCENARIOS:
+        solution = portfolio.solve_rebalance(
+            dict(zip(tickers, values)),
+            dict(zip(tickers, weights)),
+            cash=cash,
+            cost_rate=cost_rate,
+        )
+        reference = decimal_root(values, weights, cash, cost_rate)
+        relative = float(abs(Decimal(solution.post_nav) - reference)) / max(
+            float(reference), 1e-300
+        )
+        assert relative <= 1e-14
+        assert solution.slope > 0.99
+
+
+def test_a_materially_wrong_root_is_not_excused_by_a_small_residual():
+    """The reviewer's case: a 25% error with a residual of zero must not be returned.
+
+    ``v = (100, 100, 100)`` against thirds at ``c = 1 - 2**-52``. The earlier
+    arrangement computed ``(V_minus - c * (sold - bought)) / (1 + c * (W_B - W_S))``,
+    whose numerator cancels to almost nothing there, and returned 256.0 against a true
+    root of 240. Because the equation's slope has fallen to ``1 - c``, that wrong value
+    satisfies the equation to a residual of zero -- so the residual cannot be what
+    decides this, and the solve is refused instead.
+    """
+    values, weights = [100.0, 100.0, 100.0], [1 / 3, 1 / 3, 1 / 3]
+    cost_rate = 1 - 2**-52
+    reference = float(decimal_root(values, weights, 0.0, cost_rate))
+    assert reference == pytest.approx(240.0, rel=1e-9)
+
+    # The discredited value satisfies the equation to the conservation tolerance.
+    stale = 256.0
+    residual = portfolio._equation_residual(stale, values, weights, 300.0, cost_rate)
+    assert abs(residual) <= portfolio.tolerance(300.0)
+    assert abs(stale - reference) / reference > 0.06
+
+    with pytest.raises(data.DataContractError) as excinfo:
+        portfolio.solve_rebalance(
+            {"A": 100.0, "B": 100.0, "C": 100.0},
+            {"A": 1 / 3, "B": 1 / 3, "C": 1 / 3},
+            cost_rate=cost_rate,
+        )
+    assert excinfo.value.rules == {"portfolio.root_not_representable"}
+    assert "not determined by these inputs" in str(excinfo.value)
+
+
+def test_a_wrong_segment_is_caught_by_self_consistency():
+    """The reviewer's other case: a root taken from the wrong branch is refused."""
+    values, weights = [40_000.0, 35_000.0, 25_000.0], [1 / 3, 1 / 3, 1 / 3]
+    cost_rate = 1 - 2**-53
+    # The exact root lies on the all-sells branch, far from the 75,000 breakpoint the
+    # double-precision buy/sell split lands on.
+    reference = float(decimal_root(values, weights, 0.0, cost_rate))
+    assert reference == pytest.approx(66_666.666666667, rel=1e-9)
+    assert abs(reference - 75_000.0) > 8_000.0
+
+    with pytest.raises(data.DataContractError) as excinfo:
+        portfolio.solve_rebalance(
+            {"A": 40_000.0, "B": 35_000.0, "C": 25_000.0},
+            {"A": 1 / 3, "B": 1 / 3, "C": 1 / 3},
+            cost_rate=cost_rate,
+        )
+    assert excinfo.value.rules == {"portfolio.root_not_representable"}
+
+
+@pytest.mark.parametrize("cost_rate", [0.9, 0.99, 0.999, 0.9999, 1 - 1e-9])
+def test_high_but_representable_fees_still_solve_and_conserve(cost_rate):
+    """Beyond 0.99 the engine still returns a root, and it still funds itself."""
+    solution = portfolio.solve_rebalance(
+        {"A": 30_000.0, "B": 45_000.0, "C": 25_000.0},
+        {"D": 1 / 3, "E": 1 / 3, "F": 1 / 3},
+        cost_rate=cost_rate,
+    )
+    expected = 100_000.0 * (1 - cost_rate) / (1 + cost_rate)
+    assert solution.post_nav == pytest.approx(expected, rel=1e-12)
+    assert abs(solution.cash_residual) <= portfolio.tolerance(100_000.0)
+    assert solution.fee == pytest.approx(cost_rate * solution.traded_notional, rel=EXACT)
+    assert solution.post_nav + solution.fee == pytest.approx(100_000.0, rel=1e-12)
+
+
+def test_a_root_exactly_on_a_breakpoint_is_solved_not_clamped():
+    """An at-target portfolio puts every breakpoint on the root itself."""
+    for cost_rate in (0.0, C, 0.25, 0.9):
+        solution = portfolio.solve_rebalance(
+            {"A": 50.0, "B": 50.0}, {"A": 0.5, "B": 0.5}, cost_rate=cost_rate
+        )
+        assert solution.post_nav == pytest.approx(100.0, rel=EXACT)
+        assert solution.traded_notional == 0.0
+        assert solution.fee == 0.0
+        reference = float(decimal_root([50.0, 50.0], [0.5, 0.5], 0.0, cost_rate))
+        assert solution.post_nav == pytest.approx(reference, rel=1e-15)
+
+
+def test_the_zero_cost_root_is_the_pre_trade_nav_exactly():
+    for case in sorted(SOLVER_CASES):
+        values, weights, cash = SOLVER_CASES[case]
+        tickers = [f"T{index}" for index in range(len(values))]
+        solution = portfolio.solve_rebalance(
+            dict(zip(tickers, values)), dict(zip(tickers, weights)), cash=cash, cost_rate=0.0
+        )
+        assert solution.post_nav == solution.pre_nav
+        assert solution.fee == 0.0
+        assert solution.root_residual == 0.0
+        assert solution.slope == pytest.approx(1.0, rel=1e-15)
+
+
+@pytest.mark.parametrize("scale", [1e-6, 1e-3, 1.0, 1e3, 1e6, 1e9])
+def test_the_root_is_accurate_at_every_positive_nav_scale(scale):
+    values = [40_000.0 * scale, 35_000.0 * scale, 25_000.0 * scale]
+    weights = [1 / 3, 1 / 3, 1 / 3]
+    solution = portfolio.solve_rebalance(
+        dict(zip(["A", "B", "C"], values)), dict(zip(["A", "B", "C"], weights)), cost_rate=C
+    )
+    reference = decimal_root(values, weights, 0.0, C)
+    assert float(abs(Decimal(solution.post_nav) - reference)) <= solution.root_accuracy_bound
+    assert solution.post_nav == pytest.approx(DRIFT_NAV * scale, rel=1e-12)
+    assert abs(solution.cash_residual) <= portfolio.tolerance(solution.pre_nav)
+
+
+# --- P2-2: conservation at each event's own NAV scale ---------------------
+
+
+@pytest.fixture
+def collapsing_ledger(portfolio_calendar, first_sessions):
+    """A run that opens at a billion and falls four orders before it ends.
+
+    The spread is the point: a tolerance taken once from the opening or closing wealth
+    is a thousand times looser than the one an intermediate boundary deserves.
+    """
+    sessions = list(data.session_index(portfolio_calendar))
+    collapse = [100.0 * 0.85**position for position in range(len(sessions))]
+    return ledger_for(
+        portfolio_calendar,
+        close_fn=path_close(dict.fromkeys(("XLB", "XLE", "XLF", "XLI"), collapse)),
+        schedule={"2010-01": THIRDS, "2010-02": {"XLB": 0.5, "XLI": 0.5}, "2010-03": THIRDS},
+        liquidation=first_sessions["2010-04"],
+        initial_cash=1e9,
+        strategy_id="collapsing",
+    )
+
+
+def test_the_collapsing_ledger_spans_the_scales_the_finding_needs(collapsing_ledger):
+    """Guards the injections below: the run really does change scale by orders."""
+    nav = collapsing_ledger.daily_nav
+    assert collapsing_ledger.initial_cash == 1e9
+    assert float(nav["marked_nav"].max()) >= 1e9
+    assert float(nav["marked_nav"].min()) <= 1e6
+    run_wide = portfolio.tolerance(
+        max(collapsing_ledger.initial_cash, collapsing_ledger.final_cash)
+    )
+    smallest = portfolio.tolerance(float(nav["marked_nav"].min()))
+    assert run_wide / smallest > 100.0
+    # And the real ledger passes: per-event tolerances raise nothing on sound books.
+    portfolio._check_reconciliation(collapsing_ledger)
+
+
+def smallest_nav_session(ledger):
+    """The session whose marked NAV is smallest, and that NAV."""
+    nav = ledger.daily_nav
+    row = nav.loc[nav["marked_nav"].idxmin()]
+    return row["session_date"], float(row["marked_nav"])
+
+
+def injection_for(ledger, scale):
+    """An error that passes the run-wide tolerance and fails the event's own.
+
+    Returned together with both tolerances so each test states why it must fail.
+    """
+    run_wide = portfolio.tolerance(max(ledger.initial_cash, ledger.final_cash))
+    event = portfolio.tolerance(scale)
+    assert event < run_wide
+    injected = 0.5 * run_wide
+    assert injected < run_wide
+    assert injected > event
+    return injected, run_wide, event
+
+
+def test_a_small_scale_nav_error_is_not_hidden_by_a_large_run(collapsing_ledger):
+    """The finding itself: an intermediate error a run-wide tolerance would accept."""
+    session, scale = smallest_nav_session(collapsing_ledger)
+    injected, run_wide, event = injection_for(collapsing_ledger, scale)
+
+    tampered = collapsing_ledger.daily_nav.copy()
+    row = tampered.index[tampered["session_date"] == session][0]
+    tampered.loc[row, "post_event_nav"] = tampered.loc[row, "post_event_nav"] + injected
+
+    with pytest.raises(data.DataContractError) as excinfo:
+        portfolio._check_reconciliation(replace(collapsing_ledger, daily_nav=tampered))
+    assert excinfo.value.rules == {"portfolio.nav_conservation"}
+    message = str(excinfo.value)
+    assert session.strftime("%Y-%m-%d") in message
+    assert "scale=" in message and "tolerance=" in message
+    # Stated explicitly: this would have passed the tolerance the old check used.
+    assert injected < run_wide
+    assert injected > event
+
+
+def test_a_small_scale_holdings_error_is_not_hidden_by_a_large_run(collapsing_ledger):
+    session, scale = smallest_nav_session(collapsing_ledger)
+    injected, _, _ = injection_for(collapsing_ledger, scale)
+
+    tampered = collapsing_ledger.holdings.copy()
+    selector = (tampered["session_date"] == session) & (
+        tampered["event_phase"] == portfolio.PHASE_POST
+    )
+    row = tampered.index[selector][0]
+    tampered.loc[row, "value"] = tampered.loc[row, "value"] + injected
+
+    with pytest.raises(data.DataContractError) as excinfo:
+        portfolio._check_reconciliation(replace(collapsing_ledger, holdings=tampered))
+    assert excinfo.value.rules == {"portfolio.holdings_reconciliation"}
+    assert session.strftime("%Y-%m-%d") in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    ("column", "rule"),
+    [
+        ("root_residual", "portfolio.root_residual"),
+        ("cash_residual", "portfolio.cash_residual"),
+    ],
+)
+def test_a_small_scale_boundary_residual_is_not_hidden_by_a_large_run(
+    collapsing_ledger, column, rule
+):
+    events = collapsing_ledger.cost_events
+    row = events.index[events["pre_nav"].idxmin() == events.index][0]
+    smallest = events.loc[events["pre_nav"].idxmin()]
+    injected, run_wide, event = injection_for(collapsing_ledger, float(smallest["pre_nav"]))
+
+    tampered = events.copy()
+    tampered.loc[row, column] = injected
+
+    with pytest.raises(data.DataContractError) as excinfo:
+        portfolio._check_reconciliation(replace(collapsing_ledger, cost_events=tampered))
+    assert excinfo.value.rules == {rule}
+    assert f"{injected:+.6e}" in str(excinfo.value)
+    assert injected < run_wide
+
+
+def test_a_boundary_nav_that_does_not_net_its_fee_is_rejected(collapsing_ledger):
+    events = collapsing_ledger.cost_events
+    smallest = events["pre_nav"].idxmin()
+    injected, _, _ = injection_for(collapsing_ledger, float(events.loc[smallest, "pre_nav"]))
+
+    tampered = events.copy()
+    tampered.loc[smallest, "post_nav"] = tampered.loc[smallest, "post_nav"] + injected
+    with pytest.raises(data.DataContractError) as excinfo:
+        portfolio._check_reconciliation(replace(collapsing_ledger, cost_events=tampered))
+    assert excinfo.value.rules == {"portfolio.event_nav_conservation"}
+
+
+def test_the_recorded_cash_after_must_match_the_cash_carried(collapsing_ledger):
+    """The accepted cash-carry decision, enforced rather than assumed."""
+    events = collapsing_ledger.cost_events
+    # As built, the two agree exactly: a funded rebalance carries the contract's zero.
+    carried = collapsing_ledger.daily_nav.set_index("session_date")["cash"]
+    for row in events.itertuples(index=False):
+        assert row.cash_after == pytest.approx(float(carried.loc[row.boundary]), abs=1e-12)
+        if row.event_type != portfolio.EVENT_LIQUIDATION:
+            assert row.cash_after == 0.0
+            # The measured residual is kept, and it is not the carried value.
+            assert abs(row.cash_residual) <= portfolio.tolerance(row.pre_nav)
+
+    smallest = events["pre_nav"].idxmin()
+    injected, _, _ = injection_for(collapsing_ledger, float(events.loc[smallest, "pre_nav"]))
+    tampered = events.copy()
+    tampered.loc[smallest, "cash_after"] = injected
+    with pytest.raises(data.DataContractError) as excinfo:
+        portfolio._check_reconciliation(replace(collapsing_ledger, cost_events=tampered))
+    assert excinfo.value.rules == {"portfolio.cash_after_disagreement"}
+
+
+@pytest.mark.parametrize("cost_rate", portfolio.COST_SCENARIOS)
+def test_a_collapsing_run_reconciles_at_every_scale_and_cost(
+    portfolio_calendar, first_sessions, cost_rate
+):
+    """Valid small residuals at small NAVs are accepted, scenario by scenario."""
+    sessions = list(data.session_index(portfolio_calendar))
+    collapse = [100.0 * 0.85**position for position in range(len(sessions))]
+    ledger = ledger_for(
+        portfolio_calendar,
+        close_fn=path_close(dict.fromkeys(("XLB", "XLE", "XLF", "XLI"), collapse)),
+        schedule={"2010-01": THIRDS, "2010-02": {"XLB": 0.5, "XLI": 0.5}, "2010-03": THIRDS},
+        liquidation=first_sessions["2010-04"],
+        initial_cash=1e9,
+        cost_rate=cost_rate,
+    )
+    for row in ledger.cost_events.itertuples(index=False):
+        limit = portfolio.tolerance(row.pre_nav)
+        assert abs(row.root_residual) <= limit
+        assert abs(row.cash_residual) <= limit
+        assert abs(row.pre_nav - row.fee - row.post_nav) <= limit
+    nav = ledger.daily_nav
+    per_row = portfolio.CONSERVATION_TOLERANCE_SCALE * np.maximum(
+        nav["marked_nav"].abs().to_numpy(), 1.0
+    )
+    discrepancy = (nav["marked_nav"] - nav["fee"] - nav["post_event_nav"]).abs().to_numpy()
+    assert (discrepancy <= per_row).all()
+    assert ledger.compounded_interval_return == pytest.approx(ledger.wealth_return, rel=1e-12)
+
+
+# --- weight sums consistent with conservation -----------------------------
+
+
+@pytest.mark.parametrize(
+    "weights",
+    [
+        {"A": 1 / 3, "B": 1 / 3, "C": 1 / 3},
+        dict.fromkeys(data.UNIVERSE, 1 / 9),
+        {"A": 0.5, "B": 0.5},
+        {"A": 0.1, "B": 0.2, "C": 0.3, "D": 0.4},
+        {"A": 1.0},
+        {"A": 1 / 7, "B": 2 / 7, "C": 4 / 7},
+    ],
+)
+def test_ordinary_float_weight_sums_are_accepted(weights):
+    """Every ordinary allocation passes, however its fractions happen to round.
+
+    Summed exactly, nine ninths and three thirds do come back to 1.0 -- the exact sum
+    of those doubles is a tie that rounds there -- but nothing in the contract promises
+    that, and weights built by other arithmetic land an ulp or two away. The gate has
+    to pass all of them while still being tight enough for conservation.
+    """
+    total = math.fsum(weights.values())
+    assert abs(total - 1.0) <= portfolio.WEIGHT_SUM_TOLERANCE
+    solution = portfolio.solve_rebalance({}, weights, cash=V0, cost_rate=C)
+    assert solution.post_nav == pytest.approx(ENTRY_NAV, rel=1e-12)
+    assert abs(solution.cash_residual) <= portfolio.tolerance(V0)
+
+
+@pytest.mark.parametrize("deficit", [5e-10, 1e-9, 1e-7, 1e-4])
+def test_a_weight_sum_that_would_break_conservation_is_rejected(deficit):
+    """The reviewer's 0.9999999995 case: refused up front, not left to the solve.
+
+    A sum short by eps leaves eps * V_plus of cash behind, so a sum that passed
+    validation and then failed cash conservation was an inconsistency between two
+    tolerances. The weight gate is now the tighter of the two.
+    """
+    weights = {"A": 0.5 - deficit, "B": 0.5}
+    assert abs(math.fsum(weights.values()) - 1.0) == pytest.approx(deficit, rel=1e-6)
+    # Unchecked, this sum would leave deficit * V_plus behind at a 100,000 NAV.
+    assert deficit * ENTRY_NAV > portfolio.tolerance(V0)
+
+    with pytest.raises(data.DataContractError) as excinfo:
+        portfolio.solve_rebalance({}, weights, cash=V0, cost_rate=C)
+    assert excinfo.value.rules == {"portfolio.weight_sum"}
+    assert "sum to 1" in str(excinfo.value)
+
+
+def test_the_weight_tolerance_cannot_admit_a_conservation_failure():
+    """Any sum the gate accepts stays inside the conservation tolerance at any NAV."""
+    for nav in (1.0, 100.0, V0, 1e9, 1e12):
+        worst_cash_left = portfolio.WEIGHT_SUM_TOLERANCE * nav
+        assert worst_cash_left <= portfolio.tolerance(nav)
+    # And the gate is far looser than the float noise it has to tolerate: an ulp near
+    # one is about 2e-16, three orders inside the gate.
+    assert 4.0 * sys.float_info.epsilon < portfolio.WEIGHT_SUM_TOLERANCE / 100.0
+    assert abs(math.fsum([1 / 9] * 9) - 1.0) <= portfolio.WEIGHT_SUM_TOLERANCE
+
+
+def test_weights_are_still_not_normalized():
+    """An accepted sum is used as given, never rescaled to exactly one."""
+    weights = {"A": 1 / 3, "B": 1 / 3, "C": 1 / 3}
+    solution = portfolio.solve_rebalance({}, weights, cash=V0, cost_rate=C)
+    assert solution.target_weights == weights
+    assert math.fsum(solution.target_weights.values()) == math.fsum(weights.values())
