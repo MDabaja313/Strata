@@ -1909,19 +1909,29 @@ ZERO_SLOPE_WEIGHTS = {"A": 0.5000000000000002, "B": 0.5}
 ZERO_SLOPE_RATE = 1 - 2**-52
 
 
-def test_the_zero_slope_case_is_reachable_through_valid_inputs():
-    """Guards the test below: these inputs pass every other gate."""
+def test_the_unusable_slope_case_is_reachable_through_valid_inputs():
+    """Guards the test below: these inputs pass every other gate.
+
+    Under the earlier ``(1 - c * W_S) + c * W_B`` the cancellation collapsed this
+    slope to exactly 0.0, and dividing raised ZeroDivisionError. The stable
+    rearrangement resolves it instead, to about 5e-32 -- still orders below the noise
+    floor of the weights, so it is still refused, but no longer a degenerate zero
+    manufactured by the arithmetic.
+    """
     total = math.fsum(ZERO_SLOPE_WEIGHTS.values())
     assert abs(total - 1.0) <= portfolio.WEIGHT_SUM_TOLERANCE
     assert 0.0 <= ZERO_SLOPE_RATE < 1.0
     _, slope = portfolio._segment_terms(
         [50.0, 50.0], list(ZERO_SLOPE_WEIGHTS.values()), 0.0, ZERO_SLOPE_RATE, 10.0
     )
-    assert slope == 0.0
+    assert 0.0 <= slope < 1e-30
     assert not portfolio._usable_slope(slope, total)
+    # The discredited expression is what produced the exact zero.
+    unstable = (1.0 - ZERO_SLOPE_RATE * total) + ZERO_SLOPE_RATE * 0.0
+    assert unstable == 0.0
 
 
-def test_a_zero_slope_is_refused_structurally_not_by_zero_division():
+def test_an_unusable_slope_is_refused_structurally_not_by_zero_division():
     """The reproduced defect raised ZeroDivisionError out of a private helper."""
     with pytest.raises(data.DataContractError) as excinfo:
         portfolio.solve_rebalance(
@@ -1932,12 +1942,25 @@ def test_a_zero_slope_is_refused_structurally_not_by_zero_division():
 
 
 def test_segment_terms_never_divides():
-    """The terms come back unreduced, so no caller can be surprised by the slope."""
+    """The terms come back unreduced, so no caller can be surprised by the slope.
+
+    Demonstrated on a slope of exactly zero. No weight vector the contract accepts
+    reaches one any more, so it is built here by handing the private helper a weight of
+    2 at a cost rate of 0.5, where ``(1 - c) + c * (1 - W)`` is ``0.5 - 0.5``. The
+    helper's contract is to return the two lines whatever they are; deciding whether
+    the slope can be divided by belongs to :func:`_usable_slope`.
+    """
+    numerator, slope = portfolio._terms_for_pattern([50.0], [2.0], 0.0, 0.5, (False,), 0.0)
+    assert slope == 0.0  # would have raised ZeroDivisionError had it divided
+    assert math.isfinite(numerator)
+    assert not portfolio._usable_slope(slope, 2.0)
+
+    # And on the valid inputs that previously produced that zero.
     numerator, slope = portfolio._segment_terms(
         [50.0, 50.0], list(ZERO_SLOPE_WEIGHTS.values()), 0.0, ZERO_SLOPE_RATE, 10.0
     )
     assert math.isfinite(numerator)
-    assert slope == 0.0  # would have raised ZeroDivisionError had it divided
+    assert not portfolio._usable_slope(slope, math.fsum(ZERO_SLOPE_WEIGHTS.values()))
 
 
 @pytest.mark.parametrize(
@@ -2040,15 +2063,16 @@ def test_the_highest_representable_fees_either_solve_or_refuse_cleanly(cost_rate
 ULP_WEIGHTS = {"A": 0.5, "B": 0.5}
 ULP_TARGET = {"A": 50.0, "B": 50.0}
 
-# Measured ceilings, in ulps of the reference NAV, over every case in this section plus
-# the drifted and replacement shapes. At the registered cost scenarios the quotient is
-# well conditioned and lands within an ulp. As the cost rate approaches one the slope
-# falls towards 1 - c and the representation of c itself, known only to half an ulp of
-# 1, is amplified by 1 / slope: at c = 0.99 that permits about eps / 0.01, which is a
-# hundred ulps, and 48 were seen. This is the conditioning of the problem rather than
-# of the implementation, so the budget widens with it instead of being one figure.
+# Measured ceilings, in ulps of the reference NAV, over 2,194 solved cases spanning
+# every shape and rate in this file: the worst is 1.996 ulps, at c = 0.999. Both
+# budgets are therefore flat and tight. They were not always: while the slope was
+# computed as (1 - c * W_S) + c * W_B, and the weight total rounded before its
+# deviation from one was taken, the error at high cost rates ran to millions of ulps
+# and could only be accommodated by a budget scaled by 1 / slope. Correcting the
+# arithmetic removed the need for that, and a flat budget is what keeps the comparison
+# able to fail.
 REGISTERED_ULP_BUDGET = 2.0
-EXTREME_ULP_BUDGET = 64.0
+EXTREME_ULP_BUDGET = 4.0
 
 # Cost rates the matrix requires: the registered scenarios, the rate from the finding,
 # and rates up to the largest representable double below one.
@@ -2091,22 +2115,19 @@ def weight_sum_is_exact(weights):
 
 
 def nav_budget_ulps(solution, weights, cost_rate):
-    """The accuracy to require of a NAV, in ulps of the reference, and why.
+    """The accuracy to require of a NAV, in ulps of the reference.
 
-    At the registered cost scenarios the slope is near one and the quotient is well
-    conditioned, so the root must land within a couple of ulps. Approaching the cost
-    limit the slope falls towards ``1 - c``, and two separate ulp-sized uncertainties
-    are amplified by ``1 / slope``: the representation of ``c`` itself, and -- only
-    when the weights do not sum to exactly one -- the representation of their sum. The
-    first is bounded by a fixed ulp budget because the engine computes ``1 - c``
-    exactly; the second is irreducible in float64 and is allowed for explicitly rather
-    than hidden in a wider flat figure.
+    A couple of ulps at the registered cost scenarios and four anywhere else, whatever
+    the slope and whether or not the weights sum to exactly one. Both terms that used
+    to degrade near the cost limit are now computed accurately: ``1 - c`` exactly, and
+    the weights' deviation from one as an exact difference rather than a rounded
+    total. The budget no longer has to widen with the conditioning, so it stays a
+    figure a wrong answer can exceed.
     """
+    del solution, weights  # the budget no longer depends on the conditioning
     if cost_rate in portfolio.COST_SCENARIOS:
         return REGISTERED_ULP_BUDGET
-    if weight_sum_is_exact(weights):
-        return EXTREME_ULP_BUDGET
-    return EXTREME_ULP_BUDGET / solution.slope
+    return EXTREME_ULP_BUDGET
 
 
 def assert_matches_reference(solution, values, weights, cash, cost_rate, budget):
@@ -2357,3 +2378,330 @@ def test_the_fixed_point_allowance_is_plain_ulps_not_the_conditioning_claim():
         excess,
     )
     assert numerator / slope == solution.post_nav
+
+
+# --- the pre-trade NAV must be one correctly rounded sum ------------------
+
+
+def single_rounded_nav(values, cash):
+    """The contractual pre-trade NAV: one correctly rounded sum of cash and holdings."""
+    return math.fsum([cash, *values])
+
+
+def test_adding_cash_to_a_rounded_holding_total_rounds_twice():
+    """The reproduction's premise, stated before the engine is involved.
+
+    ``cash + fsum(values)`` rounds the holdings and then rounds again. For these
+    inputs the two answers differ by an ulp, and the equation's slope at this cost
+    rate turns that ulp into seven tenths of a microdollar.
+    """
+    ulp = math.ulp(50.0)
+    values = [math.nextafter(50.0, math.inf), 50.0]
+    two_step = ulp + math.fsum(values)
+    one_sum = math.fsum([ulp, *values])
+
+    assert one_sum == 100.00000000000001
+    assert two_step == 100.0
+    assert one_sum != two_step
+    assert abs(one_sum - two_step) == math.ulp(100.0)
+
+
+def test_the_cash_plus_holdings_reproduction_matches_the_reference():
+    """The reviewer's exact inputs, against the independent oracle.
+
+    Before the correction the engine's pre-trade NAV was 100.0 rather than
+    100.00000000000001, and its post-cost NAV came out at 99.99999928945726 with a fee
+    seven tenths of a microdollar adrift.
+    """
+    ulp = math.ulp(50.0)
+    values = {"A": math.nextafter(50.0, math.inf), "B": 50.0}
+    weights = {"A": 0.5, "B": 0.5}
+    cost_rate = 0.99999999
+
+    solution = portfolio.solve_rebalance(values, weights, cash=ulp, cost_rate=cost_rate)
+    root, trades, notional, fee = decimal_reference(
+        [values["A"], values["B"]], [0.5, 0.5], ulp, cost_rate
+    )
+
+    assert solution.pre_nav == 100.00000000000001
+    assert solution.pre_nav == single_rounded_nav(list(values.values()), ulp)
+    assert solution.post_nav == pytest.approx(100.00000000000001, abs=1e-12)
+    assert nav_error_ulps(solution.post_nav, root) <= REGISTERED_ULP_BUDGET
+    assert solution.post_nav != pytest.approx(99.99999928945726, abs=1e-9)
+    assert abs(Decimal(solution.fee) - fee) <= Decimal(1e-20)
+    assert abs(Decimal(solution.traded_notional) - notional) <= Decimal(1e-14)
+    assert abs(solution.cash_residual) <= portfolio.tolerance(solution.pre_nav)
+
+
+@pytest.mark.parametrize(
+    "cash",
+    [
+        0.0,
+        math.ulp(50.0),
+        math.ulp(50.0) / 2,
+        math.ulp(50.0) * 3,
+        math.ulp(100.0),
+        1e-9,
+        0.5,
+        1_000.0,
+    ],
+)
+@pytest.mark.parametrize("cost_rate", [0.0, 0.0010, 0.0025, 0.99999999, 1 - 1e-12])
+def test_cash_of_any_size_uses_the_single_rounded_nav(cash, cost_rate):
+    """Zero cash, one ulp of cash, and materially positive cash alike."""
+    values = {"A": math.nextafter(50.0, math.inf), "B": 50.0}
+    weights = {"A": 0.5, "B": 0.5}
+    try:
+        solution = portfolio.solve_rebalance(values, weights, cash=cash, cost_rate=cost_rate)
+    except data.DataContractError as error:
+        assert error.rules == {"portfolio.root_not_representable"}
+        return
+
+    assert solution.pre_nav == single_rounded_nav(list(values.values()), cash)
+    budget = nav_budget_ulps(solution, list(weights.values()), cost_rate)
+    assert_matches_reference(solution, values, weights, cash, cost_rate, budget)
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        {"A": math.nextafter(50.0, math.inf), "B": 50.0},
+        {"A": 50.0, "B": math.nextafter(50.0, -math.inf)},
+        {"A": 1 / 3, "B": 1 / 3, "C": 1 / 3},
+        {"A": 0.1, "B": 0.2, "C": 0.30000000000000004},
+        {"A": 1e16, "B": 1.0},
+    ],
+)
+def test_holdings_that_round_differently_when_cash_is_added_separately(values):
+    """Two or more holdings whose total depends on where cash joins the sum."""
+    cash = math.ulp(float(max(values.values())))
+    two_step = cash + math.fsum(values.values())
+    one_sum = math.fsum([cash, *values.values()])
+    weights = dict.fromkeys(values, 1.0 / len(values))
+    if abs(math.fsum(weights.values()) - 1.0) > portfolio.WEIGHT_SUM_TOLERANCE:
+        pytest.skip("these weights do not sum to one closely enough to be valid")
+
+    solution = portfolio.solve_rebalance(values, weights, cash=cash, cost_rate=C)
+    assert solution.pre_nav == one_sum
+    root, _, _, _ = decimal_reference(
+        [values[key] for key in sorted(values)],
+        [weights[key] for key in sorted(values)],
+        cash,
+        C,
+    )
+    assert nav_error_ulps(solution.post_nav, root) <= REGISTERED_ULP_BUDGET
+    if one_sum != two_step:
+        # The case the correction is about: the old anchor was a different number.
+        assert abs(one_sum - two_step) > 0.0
+
+
+def test_initial_entry_and_partial_rebalance_keep_the_single_rounded_nav():
+    """Entry is all cash and a partial rebalance is a mix; both anchor the same way."""
+    entry = portfolio.solve_rebalance({}, THIRDS, cash=V0, cost_rate=C)
+    assert entry.pre_nav == math.fsum([V0])
+    assert entry.pre_nav == V0
+    assert entry.post_nav == pytest.approx(ENTRY_NAV, rel=EXACT)
+
+    values = {"A": 40.0, "B": 30.0, "C": 30.0, "D": 0.0}
+    weights = {"B": 0.5, "C": 0.2, "D": 0.3}
+    cash = math.ulp(100.0)
+    partial = portfolio.solve_rebalance(values, weights, cash=cash, cost_rate=C)
+    assert partial.pre_nav == single_rounded_nav(list(values.values()), cash)
+    assert_matches_reference(partial, values, weights, cash, C, REGISTERED_ULP_BUDGET)
+
+
+def test_the_ledger_marks_nav_with_one_rounded_sum(portfolio_calendar, first_sessions):
+    """The reported ledger values use the same anchor the solver does."""
+    ledger = ledger_for(
+        portfolio_calendar,
+        close_fn=flat_close(level=137.4231),
+        schedule={"2010-01": THIRDS, "2010-02": THIRDS},
+        liquidation=first_sessions["2010-03"],
+    )
+    holdings = ledger.holdings
+    for row in ledger.daily_nav.itertuples(index=False):
+        for phase, column in (
+            (portfolio.PHASE_PRE, "marked_nav"),
+            (portfolio.PHASE_POST, "post_event_nav"),
+        ):
+            block = holdings.loc[
+                (holdings["session_date"] == row.session_date) & (holdings["event_phase"] == phase)
+            ]
+            cash = (
+                row.cash
+                if phase == portfolio.PHASE_POST
+                else getattr(row, column) - math.fsum(block["value"])
+            )
+            expected = math.fsum([cash, *block["value"]])
+            assert getattr(row, column) == pytest.approx(expected, abs=1e-9)
+
+
+# --- the mixed buy/sell slope must keep its precision ---------------------
+
+
+def exact_slope(weights, pattern, cost):
+    """The segment slope at 60 digits, from the contract's own definition."""
+    buy = sum((Decimal(w) for w, b in zip(weights, pattern) if b), Decimal(0))
+    sell = sum((Decimal(w) for w, b in zip(weights, pattern) if not b), Decimal(0))
+    return 1 - Decimal(cost) * sell + Decimal(cost) * buy
+
+
+def test_the_tiny_buy_weight_reproduction_matches_the_reference():
+    """The reviewer's exact inputs: a buy weight of 2**-30 at c = 0.99999999.
+
+    Before the correction the engine returned 84.29823104325881 against a reference of
+    84.29823110944038, 4.66 million ulps out, because ``1 - c * W_S`` lost its
+    significant digits before the buy term was added.
+    """
+    values = {"A": 0.0, "B": 100.0}
+    weights = {"A": 2**-30, "B": 1.0 - 2**-30}
+    cost_rate = 0.99999999
+    assert math.fsum(weights.values()) == 1.0
+    assert Decimal(weights["A"]) + Decimal(weights["B"]) == 1  # exact, not just rounded
+
+    solution = portfolio.solve_rebalance(values, weights, cost_rate=cost_rate)
+    root, trades, notional, fee = decimal_reference(
+        [0.0, 100.0], list(weights.values()), 0.0, cost_rate
+    )
+
+    assert float(root) == pytest.approx(84.29823110944038, abs=1e-9)
+    assert solution.post_nav == pytest.approx(84.29823110944038, abs=1e-9)
+    assert nav_error_ulps(solution.post_nav, root) <= REGISTERED_ULP_BUDGET
+    assert solution.post_nav != pytest.approx(84.29823104325881, abs=1e-11)
+    # The slope itself is now the exactly rounded one.
+    pattern = portfolio._pattern([0.0, 100.0], list(weights.values()), solution.post_nav)
+    _, slope = portfolio._terms_for_pattern(
+        [0.0, 100.0], list(weights.values()), 0.0, cost_rate, pattern, 0.0
+    )
+    assert slope == pytest.approx(
+        float(exact_slope(list(weights.values()), pattern, cost_rate)), rel=1e-15
+    )
+    assert_matches_reference(solution, values, weights, 0.0, cost_rate, REGISTERED_ULP_BUDGET)
+
+
+@pytest.mark.parametrize("exponent", [10, 20, 30, 40, 52])
+@pytest.mark.parametrize("cost_rate", [0.0, 0.0010, 0.0025, 0.99, 0.99999999, 1 - 1e-12])
+def test_small_and_large_buy_weights_keep_their_precision(exponent, cost_rate):
+    """Smaller and larger buy weights, all exactly representable and summing to one."""
+    buy = 2.0**-exponent
+    weights = {"A": buy, "B": 1.0 - buy}
+    values = {"A": 0.0, "B": 100.0}
+    assert Decimal(weights["A"]) + Decimal(weights["B"]) == 1
+
+    try:
+        solution = portfolio.solve_rebalance(values, weights, cost_rate=cost_rate)
+    except data.DataContractError as error:
+        assert error.rules == {"portfolio.root_not_representable"}
+        return
+    pattern = portfolio._pattern([0.0, 100.0], list(weights.values()), solution.post_nav)
+    _, slope = portfolio._terms_for_pattern(
+        [0.0, 100.0], list(weights.values()), 0.0, cost_rate, pattern, 0.0
+    )
+    reference_slope = float(exact_slope(list(weights.values()), pattern, cost_rate))
+    if reference_slope:
+        assert slope == pytest.approx(reference_slope, rel=1e-14)
+    assert_matches_reference(solution, values, weights, 0.0, cost_rate, REGISTERED_ULP_BUDGET)
+
+
+@pytest.mark.parametrize(
+    ("label", "values", "weights", "cash"),
+    [
+        (
+            "three dyadic",
+            {"A": 0.0, "B": 50.0, "C": 50.0},
+            {"A": 2**-20, "B": 0.5, "C": 0.5 - 2**-20},
+            0.0,
+        ),
+        (
+            "four dyadic",
+            {"A": 0.0, "B": 40.0, "C": 30.0, "D": 30.0},
+            {"A": 2**-30, "B": 0.25, "C": 0.25, "D": 0.5 - 2**-30},
+            0.0,
+        ),
+        ("thirds", {"A": 40.0, "B": 35.0, "C": 25.0}, dict(zip("ABC", [1 / 3] * 3)), 0.0),
+        ("ninths", dict(zip(data.UNIVERSE, [10.0] * 9)), dict.fromkeys(data.UNIVERSE, 1 / 9), 0.0),
+        (
+            "nonuniform",
+            {"A": 1.0, "B": 2.0, "C": 3.0, "D": 4.0},
+            dict(zip("ABCD", [0.125, 0.25, 0.5, 0.125])),
+            0.0,
+        ),
+        ("mixed with cash", {"A": 0.0, "B": 90.0}, {"A": 2**-30, "B": 1.0 - 2**-30}, 10.0),
+        (
+            "partial overlap",
+            {"A": 40.0, "B": 30.0, "C": 30.0, "D": 0.0},
+            {"B": 0.5, "C": 0.25, "D": 0.25},
+            0.0,
+        ),
+        ("complete replacement", {"A": 100.0, "B": 0.0}, {"B": 1.0}, 0.0),
+        ("root on a breakpoint", {"A": 50.0, "B": 50.0}, {"A": 0.5, "B": 0.5}, 0.0),
+        (
+            "adjacent to a breakpoint",
+            {"A": math.nextafter(50.0, math.inf), "B": 50.0},
+            {"A": 0.5, "B": 0.5},
+            0.0,
+        ),
+    ],
+)
+@pytest.mark.parametrize("cost_rate", [0.0, 0.0005, 0.0010, 0.0025, 0.99999999, 1 - 1e-12])
+def test_the_stable_slope_holds_across_shapes_and_rates(label, values, weights, cash, cost_rate):
+    """The full matrix the correction has to keep: shapes, cash, and rates."""
+    if exactly_at_target(
+        [values[key] for key in sorted(values)],
+        [weights.get(key, 0.0) for key in sorted(values)],
+        cash,
+    ):
+        assert_settled(portfolio.solve_rebalance(values, weights, cash=cash, cost_rate=cost_rate))
+        return
+    try:
+        solution = portfolio.solve_rebalance(values, weights, cash=cash, cost_rate=cost_rate)
+    except data.DataContractError as error:
+        assert error.rules == {"portfolio.root_not_representable"}
+        assert cost_rate > 0.99
+        return
+    budget = nav_budget_ulps(solution, [weights.get(key, 0.0) for key in sorted(values)], cost_rate)
+    assert_matches_reference(solution, values, weights, cash, cost_rate, budget)
+
+
+def test_the_slope_identity_holds_for_weight_sums_that_are_not_exactly_one():
+    """The rearrangement carries the deviation of the stored weights from one.
+
+    ``slope = (1 - c) + c * (1 - W) + 2 * c * W_B`` is derived from
+    ``1 - c * W_S + c * W_B`` by substituting ``W_S = W - W_B``; nothing in it assumes
+    ``W`` is one. Checked against the contract's own definition at 60 digits for
+    weights that sum above and below one, and for exactly representable ones.
+    """
+    vectors = (
+        [0.5, 0.5],
+        [2**-30, 1.0 - 2**-30],
+        [1 / 3, 1 / 3, 1 / 3],
+        [1 / 9] * 9,
+        [0.5 + 1e-14, 0.5],
+        [0.5 - 1e-14, 0.5],
+        [0.5000000000000002, 0.5],
+        [0.1, 0.2, 0.3, 0.4],
+    )
+    # Both categories must be present, or the identity is only shown for the easy one.
+    assert any(weight_sum_is_exact(vector) for vector in vectors)
+    assert any(not weight_sum_is_exact(vector) for vector in vectors)
+
+    for weights in vectors:
+        total = math.fsum(weights)
+        assert abs(total - 1.0) <= portfolio.WEIGHT_SUM_TOLERANCE
+        for cost_rate in (0.0, C, 0.5, 0.99, 0.99999999, 1 - 1e-12):
+            for pattern in (
+                tuple([True] * len(weights)),
+                tuple([False] * len(weights)),
+                tuple(index == 0 for index in range(len(weights))),
+            ):
+                _, slope = portfolio._terms_for_pattern(
+                    [10.0] * len(weights), weights, 0.0, cost_rate, pattern, 0.0
+                )
+                wanted = exact_slope(weights, pattern, cost_rate)
+                if wanted == 0:
+                    assert abs(slope) < 1e-30
+                    continue
+                assert abs(Decimal(slope) - wanted) <= abs(wanted) * Decimal(1e-13), (
+                    f"weights={weights} c={cost_rate} pattern={pattern}: "
+                    f"{slope!r} vs {float(wanted)!r}"
+                )

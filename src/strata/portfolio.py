@@ -323,13 +323,30 @@ def _terms_for_pattern(
     The two lines are accumulated differently, and deliberately. The numerator's terms
     are taken per asset, because they are all positive and each ``(1 +/- c) * v_i``
     rounds relative to its own size, so the exact sum of them keeps full relative
-    accuracy. The slope's weights are collapsed into exact sums *first* and multiplied
-    by the cost once each, because the slope is ``1`` minus something close to ``1``:
-    rounding ``c * w_i`` per asset leaves errors that do not cancel, and against a slope
-    of ``1 - c`` they are relative. With the weights of one side summing to exactly 1,
-    ``c * W_S`` is exact and the slope becomes exactly ``1 - c``; per asset it came out
-    wrong in the fourth significant digit at a cost rate of ``1 - 1e-12``, which the
-    division then carried straight into the root.
+    accuracy.
+
+    The slope is rearranged instead. Written directly, ``(1 - c * W_S) + c * W_B``
+    subtracts two values that both approach 1 as the cost rate does, and the rounding
+    already in ``c * W_S`` is then relative to a difference of order ``1 - c``: with a
+    buy weight of ``2**-30`` at a cost rate of 0.99999999 that cost four million ulps
+    of the root. Substituting ``W_S = W - W_B`` and splitting ``1 - c * W`` gives the
+    algebraically identical::
+
+        slope = (1 - c) + c * (1 - W) + 2 * c * W_B
+
+    where ``W`` is the total weight. Every term is now accurate relative to its own
+    size. ``1 - c`` is an exact subtraction by Sterbenz's lemma, whose operands are
+    within a factor of two of each other at the cost limit. ``1 - W`` is taken as the
+    exact sum of 1 and the negated weights: rounding the weights into a total first
+    would lose the deviation entirely -- three float thirds total to exactly 1.0 that
+    way, although as reals they fall an ulp short -- while the difference itself is
+    small and representable, so :func:`math.fsum` returns it exactly. The remaining
+    products round once each and ``math.fsum`` adds the three terms exactly.
+
+    The middle term carries the deviation of the stored weights from one rather than
+    assuming it away, so the identity holds for any weight vector the contract
+    accepts; where that deviation is what drives the slope to zero or below,
+    :func:`_usable_slope` still refuses it.
 
     Returns the two lines unreduced. The division is left to the caller, which must
     first decide with :func:`_usable_slope` whether the slope can be divided by at all.
@@ -349,8 +366,8 @@ def _terms_for_pattern(
         ]
     )
     buy_weight = math.fsum(weight for weight, buying in zip(weights, pattern) if buying)
-    sell_weight = math.fsum(weight for weight, buying in zip(weights, pattern) if not buying)
-    slope = (1.0 - cost * sell_weight) + cost * buy_weight
+    weight_deficit = math.fsum([1.0, *(-weight for weight in weights)])
+    slope = math.fsum([1.0 - cost, cost * weight_deficit, 2.0 * cost * buy_weight])
     return numerator, slope
 
 
@@ -484,28 +501,36 @@ def _solve_post_cost_nav(
             return root
         candidates[pattern] = root
 
-    # No pattern is its own fixed point when the root falls between two adjacent
-    # doubles across a kink: the branch below then points above it and the branch above
-    # points below, and neither can land on a value that is not representable. The two
-    # answers are an ulp apart and straddle the root, so the one that satisfies the
-    # equation better is correctly rounded. This is the only case in which a pattern
-    # that is not a fixed point is accepted, and it is recognized from the pair
-    # pointing at each other, not from a tolerance on the answer.
-    for pattern, root in candidates.items():
-        opposite = _pattern(values, weights, root)
-        other = candidates.get(opposite)
-        if other is None or _pattern(values, weights, other) != pattern:
-            continue
-        if abs(other - root) > _SEGMENT_SLACK_ULPS * _EPSILON * max(abs(root), 1.0):
-            continue
-        pair = sorted(
-            (root, other),
-            key=lambda value: (
-                abs(_equation_residual(value, values, weights, pre_nav, cost)),
-                value,
-            ),
-        )
-        return pair[0]
+    # No pattern is its own fixed point when the root sits on a kink. The branch below
+    # the kink then has its zero above it and the branch above has its zero below, so
+    # neither reproduces its own pattern, and the true root is the breakpoint between
+    # them -- a value no branch can land on, because solving a line cannot return the
+    # point where that line stops applying. The branch answers are then an ulp or two
+    # apart, which is what identifies the situation: a tight cluster, tested exactly in
+    # ulps rather than by a tolerance on the answer. Among that cluster and any
+    # breakpoint inside it, the value that satisfies the equation best is the root. A
+    # scattered set of answers is not a kink and is left to the fallback.
+    roots = sorted(candidates.values())
+    if roots:
+        reach = _SEGMENT_SLACK_ULPS * _EPSILON * max(abs(roots[0]), abs(roots[-1]), 1.0)
+        if roots[-1] - roots[0] <= reach:
+            choices = sorted(
+                {
+                    *roots,
+                    *(
+                        point
+                        for point in breakpoints
+                        if roots[0] - reach <= point <= roots[-1] + reach
+                    ),
+                }
+            )
+            return min(
+                choices,
+                key=lambda value: (
+                    abs(_equation_residual(value, values, weights, pre_nav, cost)),
+                    value,
+                ),
+            )
     return _bisect_root(values, weights, pre_nav, cost)
 
 
@@ -541,7 +566,10 @@ def solve_rebalance(
     _check_weight_sum(weights)
     cash_before = _finite_nonnegative(cash, "cash", "cash")
 
-    pre_nav = cash_before + math.fsum(values)
+    # One correctly rounded sum of cash and every holding. Adding cash to an already
+    # rounded total of the holdings rounds twice, and the two differ by up to half an
+    # ulp -- which 1 / slope then amplifies into the root near the cost limit.
+    pre_nav = math.fsum([cash_before, *values])
     if not (pre_nav > 0.0):
         _raise(
             "portfolio",
@@ -707,7 +735,7 @@ def solve_liquidation(
     cash_before = _finite_nonnegative(cash, "cash", "cash")
 
     risky = math.fsum(values)
-    pre_nav = cash_before + risky
+    pre_nav = math.fsum([cash_before, *values])
     traded_notional = risky
     fee = cost_rate * traded_notional
     cash_after = cash_before + risky - fee
@@ -1110,8 +1138,7 @@ def run_ledger(
                 / float(panel.loc[previous, ticker])
                 for ticker in tickers
             }
-        marked_risky = math.fsum(values.values())
-        marked_nav = cash + marked_risky
+        marked_nav = math.fsum([cash, *values.values()])
         marked_navs[session] = marked_nav
         _record_holdings(session, PHASE_PRE, values, marked_nav)
 
@@ -1185,7 +1212,7 @@ def run_ledger(
             )
 
         post_risky = math.fsum(values.values())
-        post_nav = cash + post_risky
+        post_nav = math.fsum([cash, *values.values()])
         _record_holdings(session, PHASE_POST, values, post_nav)
         nav_rows.append(
             {
