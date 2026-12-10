@@ -6,9 +6,9 @@ The MVP is an offline Python research pipeline for nine established US sector ET
 
 ## Status
 
-STR-000 received conditional design approval. STR-001 through STR-004 passed review and are merged into `main`. STR-005 is implemented on a dedicated feature branch under explicit owner authorization and awaits Codex's independent review and owner-approved merge.
+STR-000 received conditional design approval. STR-001 through STR-005 passed review and are merged into `main`. STR-006 is implemented on a dedicated feature branch under explicit owner authorization and awaits Codex's independent review and owner-approved merge.
 
-STR-005 adds the six backward-looking features and the separate execution-aligned labels. No model, portfolio, backtest, or metric logic is implemented, and no final holdout performance has been evaluated.
+STR-005 added the six backward-looking features and the separate execution-aligned labels. STR-006 adds chronological monthly groups and strict label eligibility. No model, portfolio, backtest, or metric logic is implemented, and no final holdout performance has been evaluated.
 
 ## Design and workflow
 
@@ -25,6 +25,7 @@ STR-005 adds the six backward-looking features and the separate execution-aligne
 - [STR-003: data contracts and synthetic fixtures ticket](docs/tickets/STR-003.md)
 - [STR-004: explicit acquisition and frozen snapshots ticket](docs/tickets/STR-004.md)
 - [STR-005: six factors and execution-aligned labels ticket](docs/tickets/STR-005.md)
+- [STR-006: chronological groups and label eligibility ticket](docs/tickets/STR-006.md)
 
 [AGENTS.md](AGENTS.md) defines shared authority and engineering rules. [CLAUDE.md](CLAUDE.md) defines the application implementer's workflow. Codex owns architecture documentation and independent implementation review; Claude Code owns STR-002 onward application implementation. The owner approves scope, research decisions, and merges.
 
@@ -55,7 +56,7 @@ Model fitting, backtesting, and reporting commands are not implemented yet. Data
 
 ## Features and labels
 
-[src/strata/features.py](src/strata/features.py) implements the `features.py` module contract: the six fixed backward-looking features and, separately, forward label construction. It fits nothing, imputes nothing, selects nothing, and never joins future prices into predictors. Training eligibility and decision-month splits are STR-006.
+[src/strata/features.py](src/strata/features.py) implements the `features.py` module contract: the six fixed backward-looking features and, separately, forward label construction. It fits nothing, imputes nothing, selects nothing, and never joins future prices into predictors. Training eligibility and decision-month splits are [below](#training-eligibility-and-chronological-groups).
 
 Every boundary comes from the pinned XNYS calendar. For signal month `t`, `decision_timing` derives the whole chain, and the January 2010 reference cohort resolves exactly as the protocol specifies:
 
@@ -75,6 +76,63 @@ A short history or an interior gap inside a daily window is an error, never a wi
 Feature and label access are separable, as the data dictionary requires. `predictor_matrix` is the only supported way to obtain model inputs and returns the keys plus the six values alone; `assert_no_future_columns` rejects any frame carrying a label or exit timestamp; `join_observations` builds the joined audit view for inspection only and is itself rejected as a predictor input.
 
 `load_research_inputs(path)` is the gate for computing on real data: it requires an **accepted, content-bound format 2** snapshot, so a rejected attempt and a legacy format 1 vintage are both refused rather than silently loaded. It reads only local files, never downloads, and never modifies the snapshot.
+
+## Training eligibility and chronological groups
+
+[src/strata/splits.py](src/strata/splits.py) implements the `splits.py` module contract: decision-month groups and label-availability masks. It never divides a month's ETF rows, never infers eligibility from row positions or a guessed month gap, and fits, imputes, and selects nothing.
+
+`training_split(features, labels, prediction_month=...)` returns a `TrainingSplit` holding the eligible training features, the matching eligible labels, the prediction month's nine feature rows, the eligible month IDs, the latest eligible `label_available_at`, and the eligibility trace. A month enters training only when **all** of the following hold, in instants rather than calendar labels:
+
+1. `label_available_at < feature_asof(prediction_month)` -- strictly earlier; an equal instant is **not** eligible, because at the cutoff the exit close has only just been observed;
+2. its entry month precedes the prediction month;
+3. its six feature values are finite;
+4. its complete nine-ETF cohort is present in both tables.
+
+All nine rows of a month are admitted or excluded together. Timestamps are compared as UTC instants, so the same instant written in another offset decides identically, and the 18:00 America/New_York cutoff moves with daylight saving time without any special case.
+
+`TrainingSplit.training_predictors()` and `prediction_predictors()` return model inputs through STR-005's `predictor_matrix`, so a label cannot reach a fit through this path; `training_targets()` returns the labels row-aligned with the training predictors. The prediction batch needs no prediction-period label: an unresolved label never blocks constructing it.
+
+`monthly_feature_groups` and `monthly_label_groups` validate and summarize a table as one row per entry month; `entry_months` and `month_group` are the small chronological accessors. `eligibility_trace` returns the trace alone for auditing a cutoff.
+
+### Eligibility trace
+
+Six of the 124 trace rows for the January 2010 and February 2010 refits, with instants shown in exchange-local time. The table deliberately contains labels from after the prediction month, and they stay out:
+
+| month | feature_asof | label_available_at | rows | eligible | reason |
+|---|---|---|---|---|---|
+| 2000-01 | 1999-12-31 18:00 -05:00 | 2000-02-01 18:00 -05:00 | 9 / 9 | yes | eligible |
+| 2009-10 | 2009-09-30 18:00 -04:00 | 2009-11-02 18:00 -05:00 | 9 / 9 | yes | eligible |
+| 2009-11 | 2009-10-30 18:00 -04:00 | 2009-12-01 18:00 -05:00 | 9 / 9 | yes | eligible; latest admitted in January |
+| 2009-12 | 2009-11-30 18:00 -05:00 | 2010-01-04 18:00 -05:00 | 9 / 9 | no | `label_not_available_at_cutoff` |
+| 2010-01 | 2009-12-31 18:00 -05:00 | 2010-02-01 18:00 -05:00 | 9 / 9 | no | `prediction_month` |
+| 2010-02 | 2010-01-29 18:00 -05:00 | 2010-03-01 18:00 -05:00 | 9 / 9 | no | `not_before_prediction_month` |
+
+At the January 2010 cutoff of 2009-12-31 18:00 EST the eligible set is the January 2000 through November 2009 cohorts: **119 months, 1,071 observations**, with the latest eligible label available 2009-12-01 18:00 EST. The February 2010 refit uses the 2010-01-29 18:00 EST cutoff, which admits December 2009 and makes **120 months, 1,080 observations**, while January 2010's label -- available 2010-02-01 -- remains excluded. The window therefore expands as labels mature, with no fixed one- or two-month gap assumed anywhere.
+
+If a month's label does not exist in the supplied vintage at all, it is excluded as `label_unresolved` instead. Either way it stays out of training and the reason is in the trace.
+
+### Maturity is traced; invalid data is an error
+
+Legitimate ineligibility and invalid data are deliberately different outcomes. A month that is merely not yet mature, is unresolved, lacks features, or is not earlier than the prediction month is **excluded and recorded** in the trace with its reason. Invalid data **raises** `DataContractError` under an explicit rule, so no required history is quietly shortened and no value is manufactured:
+
+| Rule | Rejected input |
+|---|---|
+| `features.cohort_membership` / `labels.cohort_membership` | a month group that is not exactly the approved nine ETFs, naming each missing and unexpected ticker |
+| `features.duplicate_key` / `labels.duplicate_key` | a repeated `(ticker, entry_month)` |
+| `features.nonfinite_value` / `labels.nonfinite_value` | a missing or infinite feature or label value |
+| `features.inconsistent_month_metadata` / `labels.inconsistent_month_metadata` | two cutoffs, or two availability instants, inside one month |
+| `features.naive_timestamp` / `labels.naive_timestamp` | a timestamp column without a timezone, which cannot express an instant |
+| `features.month_label_dtype` / `features.unnormalized_month` | an `entry_month` that is not a timezone-naive month label |
+| `observations.shared_timestamp_conflict` | features and labels disagreeing on a month's `entry_session` or `execution_at` |
+| `splits.prediction_cohort_missing` | a prediction month without a complete nine-ETF feature cohort |
+| `splits.no_eligible_training_month` | nothing eligible at the cutoff, unless `allow_empty_training=True` |
+| `features.future_column_leak` | a feature table carrying label or exit columns, including the joined audit view |
+
+### Development chronology
+
+`development_entry_months()` enumerates the protocol's 96 development entry cohorts, January 2010 through December 2017, and `REPORTING_BLOCKS` holds the four consecutive reporting blocks -- 2010-2011, 2012-2013, 2014-2015, 2016-2017 -- which tile that period exactly. They are chronological reporting blocks, never shuffled cross-validation folds, and no boundary is chosen from an outcome. `reporting_block(entry_month)` maps a month to its block and `require_development_entry_month` refuses a month outside the period, naming a reserved final-holdout month as reserved.
+
+This module computes eligibility and returns inputs. It evaluates no model, no portfolio, and no performance, so it cannot report a holdout outcome; the reserved 2018-2025 cohorts remain unevaluated.
 
 ## Explicit data acquisition
 

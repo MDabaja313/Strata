@@ -16,7 +16,7 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-from strata import data
+from strata import data, features
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -338,3 +338,120 @@ def feature_calendar() -> pd.DataFrame:
 @pytest.fixture
 def price_builder() -> Callable[..., pd.DataFrame]:
     return synthetic_prices
+
+
+# ---------------------------------------------------------------------------
+# STR-006 observation builders
+# ---------------------------------------------------------------------------
+
+# Long enough for entry cohorts from January 2000 (its signal month is December 1999)
+# through April 2010 (its exit is the first session of May 2010).
+ELIGIBILITY_CALENDAR_START = "1999-11-01"
+ELIGIBILITY_CALENDAR_END = "2010-05-31"
+
+# The vintage the eligibility fixtures imitate: features through the April 2010 entry
+# cohort, labels only through March 2010, whose exit has resolved.
+ELIGIBILITY_FIRST_ENTRY_MONTH = "2000-01-01"
+ELIGIBILITY_LAST_FEATURE_MONTH = "2010-04-01"
+ELIGIBILITY_LAST_LABEL_MONTH = "2010-03-01"
+
+
+def _observation_dtypes(frame: pd.DataFrame, session_columns, instant_columns, value_columns):
+    """Apply the declared contract dtypes without reordering or filling anything."""
+    typed = frame.copy()
+    typed["ticker"] = typed["ticker"].astype(object)
+    for column in session_columns:
+        typed[column] = typed[column].astype(data.SESSION_DATE_DTYPE)
+    for column in instant_columns:
+        typed[column] = pd.to_datetime(typed[column], utc=True)
+    for column in value_columns:
+        typed[column] = typed[column].astype("float64")
+    return typed
+
+
+def synthetic_observations(
+    calendar: pd.DataFrame,
+    *,
+    feature_months: Sequence[object],
+    label_months: Sequence[object],
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Build feature and label tables for whole nine-ETF cohorts from decision timing.
+
+    The feature and label *values* are arbitrary finite placeholders: STR-006 decides
+    eligibility from timestamps alone, so the fixture states the timestamps faithfully
+    and does not reproduce any feature or label formula. Supplying different month
+    ranges is how a data vintage with unresolved recent labels is expressed.
+    """
+    feature_labels = [features.month_label(value) for value in feature_months]
+    label_labels = [features.month_label(value) for value in label_months]
+
+    feature_rows: list[dict[str, object]] = []
+    label_rows: list[dict[str, object]] = []
+    for month_index, month in enumerate(sorted(set(feature_labels) | set(label_labels))):
+        timing = features.decision_timing(calendar, month)
+        for index, ticker in enumerate(data.UNIVERSE):
+            if month in feature_labels:
+                feature_rows.append(
+                    {
+                        "ticker": ticker,
+                        "entry_month": month,
+                        "signal_month": timing.signal_month,
+                        "signal_session": timing.signal_session,
+                        "feature_asof": timing.feature_asof,
+                        "entry_session": timing.entry_session,
+                        "execution_at": timing.execution_at,
+                        **{
+                            name: float(index + 1) + position / 10.0 + month_index / 1000.0
+                            for position, name in enumerate(features.FEATURE_NAMES)
+                        },
+                    }
+                )
+            if month in label_labels:
+                raw = 0.01 * index + 0.0001 * month_index
+                label_rows.append(
+                    {
+                        "ticker": ticker,
+                        "entry_month": month,
+                        "entry_session": timing.entry_session,
+                        "execution_at": timing.execution_at,
+                        "exit_session": timing.exit_session,
+                        "label_end": timing.label_end,
+                        "label_available_at": timing.label_available_at,
+                        "raw_return": raw,
+                        "relative_label": 0.01 * index - 0.04,
+                    }
+                )
+
+    feature_frame = _observation_dtypes(
+        pd.DataFrame(feature_rows, columns=list(features.FEATURES_COLUMNS)),
+        ("entry_month", "signal_month", "signal_session", "entry_session"),
+        ("feature_asof", "execution_at"),
+        features.FEATURE_NAMES,
+    )
+    label_frame = _observation_dtypes(
+        pd.DataFrame(label_rows, columns=list(features.LABELS_COLUMNS)),
+        ("entry_month", "entry_session", "exit_session"),
+        ("execution_at", "label_end", "label_available_at"),
+        features.LABEL_VALUE_COLUMNS,
+    )
+    return feature_frame, label_frame
+
+
+@pytest.fixture(scope="session")
+def eligibility_calendar() -> pd.DataFrame:
+    """A pinned calendar covering the January 2000 to April 2010 entry cohorts."""
+    return data.build_session_calendar(ELIGIBILITY_CALENDAR_START, ELIGIBILITY_CALENDAR_END)
+
+
+@pytest.fixture(scope="session")
+def eligibility_tables(eligibility_calendar) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Features through April 2010 and labels through March 2010, as one vintage."""
+    return synthetic_observations(
+        eligibility_calendar,
+        feature_months=features.entry_month_range(
+            ELIGIBILITY_FIRST_ENTRY_MONTH, ELIGIBILITY_LAST_FEATURE_MONTH
+        ),
+        label_months=features.entry_month_range(
+            ELIGIBILITY_FIRST_ENTRY_MONTH, ELIGIBILITY_LAST_LABEL_MONTH
+        ),
+    )
