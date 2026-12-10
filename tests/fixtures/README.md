@@ -129,3 +129,21 @@ the STR-003 arithmetic (`adjusted_close = base + 0.25 * k`,
 2009-12-23 and the XLE split on 2010-01-04. Its `absent` argument pads chosen
 ticker/session pairs with NaN across every field, which is how the provider
 represents a ticker that had not yet listed.
+
+## STR-006 observation tables
+
+`synthetic_observations` in `tests/conftest.py` builds whole nine-ETF feature and
+label cohorts for chosen entry months, taking every timestamp from
+`features.decision_timing` over the pinned calendar and applying the contract dtypes
+explicitly rather than through the module under test. Its feature and label *values*
+are arbitrary finite placeholders, because STR-006 decides eligibility from
+timestamps alone and reproducing a feature formula there would only restate STR-005.
+
+The two month ranges are separate arguments, which is how a point-in-time vintage is
+expressed: `eligibility_tables` supplies features for the January 2000 through April
+2010 entry cohorts and labels only through March 2010. Trimming the label range
+further reproduces the vintage a given refit would really hold, so a month can be
+tested both as present-but-immature and as unresolved. The counts the tests assert —
+119 months and 1,071 observations at the January 2010 cutoff, 120 and 1,080 at the
+February 2010 cutoff — are hand-derived from the month arithmetic in
+`docs/research_protocol.md`, not recomputed from the splitter.
