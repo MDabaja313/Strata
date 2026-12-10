@@ -776,6 +776,16 @@ class PriceValidation:
     warmup_gaps: pd.DataFrame
 
 
+def validate_price_schema(frame: pd.DataFrame) -> pd.DataFrame:
+    """Validate a ``daily_prices`` table's columns, dtypes, and typed values only.
+
+    The schema half of :func:`validate_daily_prices`, for consumers that receive an
+    already coverage-validated table and only need to confirm its shape before
+    reading it. Returns the caller's table unchanged.
+    """
+    return _check_schema(frame, DAILY_PRICES_COLUMNS, "daily_prices")
+
+
 def validate_daily_prices(
     frame: pd.DataFrame,
     *,

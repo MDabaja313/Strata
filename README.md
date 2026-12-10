@@ -6,9 +6,9 @@ The MVP is an offline Python research pipeline for nine established US sector ET
 
 ## Status
 
-STR-000 received conditional design approval. STR-001, STR-002, and STR-003 passed review and are merged into `main`. STR-004 is implemented on a dedicated feature branch under explicit owner authorization and awaits Codex's independent review and owner-approved merge.
+STR-000 received conditional design approval. STR-001 through STR-004 passed review and are merged into `main`. STR-005 is implemented on a dedicated feature branch under explicit owner authorization and awaits Codex's independent review and owner-approved merge.
 
-STR-004 adds explicit data acquisition and immutable snapshots. No factor, model, backtest, or metric logic is implemented, and no final holdout performance has been evaluated: acquisition validates input integrity only.
+STR-005 adds the six backward-looking features and the separate execution-aligned labels. No model, portfolio, backtest, or metric logic is implemented, and no final holdout performance has been evaluated.
 
 ## Design and workflow
 
@@ -24,6 +24,7 @@ STR-004 adds explicit data acquisition and immutable snapshots. No factor, model
 - [STR-002: Python package and offline checks ticket](docs/tickets/STR-002.md)
 - [STR-003: data contracts and synthetic fixtures ticket](docs/tickets/STR-003.md)
 - [STR-004: explicit acquisition and frozen snapshots ticket](docs/tickets/STR-004.md)
+- [STR-005: six factors and execution-aligned labels ticket](docs/tickets/STR-005.md)
 
 [AGENTS.md](AGENTS.md) defines shared authority and engineering rules. [CLAUDE.md](CLAUDE.md) defines the application implementer's workflow. Codex owns architecture documentation and independent implementation review; Claude Code owns STR-002 onward application implementation. The owner approves scope, research decisions, and merges.
 
@@ -50,7 +51,30 @@ uv run --locked --offline pytest
 
 `pytest` runs the offline suite only. Network-dependent integration tests are marked `network` and excluded by default; run them deliberately with `uv run --locked pytest -m network`.
 
-Factor/label computation, model fitting, backtesting, and reporting commands are not implemented yet. Data snapshots and generated artifacts are local and ignored by Git; committed synthetic fixtures support offline verification.
+Model fitting, backtesting, and reporting commands are not implemented yet. Data snapshots and generated artifacts are local and ignored by Git; committed synthetic fixtures support offline verification.
+
+## Features and labels
+
+[src/strata/features.py](src/strata/features.py) implements the `features.py` module contract: the six fixed backward-looking features and, separately, forward label construction. It fits nothing, imputes nothing, selects nothing, and never joins future prices into predictors. Training eligibility and decision-month splits are STR-006.
+
+Every boundary comes from the pinned XNYS calendar. For signal month `t`, `decision_timing` derives the whole chain, and the January 2010 reference cohort resolves exactly as the protocol specifies:
+
+| Boundary | January 2010 cohort |
+|---|---|
+| feature cutoff (`feature_asof`) | 2009-12-31 18:00 America/New_York |
+| entry (`execution_at`) | 2010-01-04 close, 16:00 |
+| exit (`label_end`) | 2010-02-01 close, 16:00 |
+| label availability (`label_available_at`) | 2010-02-01 18:00 |
+
+`build_features(prices, calendar=..., entry_months=..., tickers=...)` returns one row per ticker and entry month, keyed `(ticker, entry_month)`, carrying `signal_month`, `signal_session`, `feature_asof`, `entry_session`, `execution_at`, and the six values. `P[t-k]` is the adjusted close on the last exchange session of the month `k` months before the signal month, so `mom_12_skip1` spans exactly 11 monthly intervals and `mom_6_skip1` exactly 5. `volatility_63` takes 63 daily simple returns from 64 consecutive closes, uses `ddof=1`, and annualizes by `sqrt(252)`. `distance_high_252` divides by the maximum of the trailing 252 closes including the signal session's own.
+
+A short history or an interior gap inside a daily window is an error, never a window silently stretched further back: the observed sessions must be exactly the pinned calendar's last *N* sessions at or before the cutoff.
+
+`build_labels` is a separate function producing a separate table: `raw_return` is the entry-close to exit-close adjusted ratio minus one, and `relative_label` subtracts the cross-sectional mean over the complete nine-ETF cohort. A cohort missing any member is rejected, so the mean is never formed over a silently reduced set. SPY is the benchmark and receives neither features nor labels.
+
+Feature and label access are separable, as the data dictionary requires. `predictor_matrix` is the only supported way to obtain model inputs and returns the keys plus the six values alone; `assert_no_future_columns` rejects any frame carrying a label or exit timestamp; `join_observations` builds the joined audit view for inspection only and is itself rejected as a predictor input.
+
+`load_research_inputs(path)` is the gate for computing on real data: it requires an **accepted, content-bound format 2** snapshot, so a rejected attempt and a legacy format 1 vintage are both refused rather than silently loaded. It reads only local files, never downloads, and never modifies the snapshot.
 
 ## Explicit data acquisition
 
