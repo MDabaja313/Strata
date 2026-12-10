@@ -1213,6 +1213,29 @@ def decimal_root(values, weights, cash, cost):
     raise AssertionError("the reference found no bracketing segment")
 
 
+def exactly_at_target(values, weights, cash):
+    """Whether the state is the contract's no-trade case in the arithmetic performed.
+
+    Stated here independently of the engine: every holding equal to its target share
+    of the pre-trade NAV, with no cash waiting, so ``w_i * V_minus - v_i`` is zero for
+    every asset by construction rather than by approximation.
+    """
+    pre_nav = cash + math.fsum(values)
+    return cash == 0.0 and all(weight * pre_nav == value for value, weight in zip(values, weights))
+
+
+def assert_settled(solution):
+    """The contract's no-trade outcome, asserted exactly rather than to a tolerance."""
+    assert solution.post_nav == solution.pre_nav
+    assert solution.traded_notional == 0.0
+    assert solution.fee == 0.0
+    assert solution.cash_after == 0.0
+    assert solution.cash_residual == 0.0
+    assert solution.root_residual == 0.0
+    assert all(trade == 0.0 for trade in solution.trades.values())
+    assert solution.post_values == solution.pre_values
+
+
 # Shapes the contract names, plus the ones the reviewer's probes exercised.
 SOLVER_CASES = {
     "drift_unchanged_targets": ([40_000.0, 35_000.0, 25_000.0], [1 / 3, 1 / 3, 1 / 3], 0.0),
@@ -1280,6 +1303,15 @@ def test_the_solved_root_matches_a_decimal_reference(case, cost_rate):
         assert cost_rate > 0.999
         return
 
+    if exactly_at_target(values, weights, cash):
+        # The contract's no-trade clause governs here, and this reference does not:
+        # it treats the weights as exact reals, where a sum an ulp below 1 demands a
+        # tiny rebalance. In the arithmetic the engine actually performs, every trade
+        # is identically zero, the equation is satisfied exactly, and the contract's
+        # answer is V_plus = V_minus. See the no-trade tests below.
+        assert_settled(solution)
+        return
+
     error_dollars = float(abs(Decimal(solution.post_nav) - reference))
     assert error_dollars <= solution.root_accuracy_bound, (
         f"{case} at c={cost_rate}: root {solution.post_nav!r} is {error_dollars:.3e} from "
@@ -1314,34 +1346,49 @@ def test_the_protocol_cost_rates_solve_to_near_machine_precision(case):
 
 
 def test_a_materially_wrong_root_is_not_excused_by_a_small_residual():
-    """The reviewer's case: a 25% error with a residual of zero must not be returned.
+    """A residual near zero cannot vouch for a root near the cost limit.
 
     ``v = (100, 100, 100)`` against thirds at ``c = 1 - 2**-52``. The earlier
     arrangement computed ``(V_minus - c * (sold - bought)) / (1 + c * (W_B - W_S))``,
-    whose numerator cancels to almost nothing there, and returned 256.0 against a true
-    root of 240. Because the equation's slope has fallen to ``1 - c``, that wrong value
-    satisfies the equation to a residual of zero -- so the residual cannot be what
-    decides this, and the solve is refused instead.
+    whose numerator cancels to almost nothing there, and returned 256.0. Because the
+    equation's slope has fallen to ``1 - c``, that wrong value satisfies the equation
+    to a residual of zero: the residual is the slope times the error, so a small slope
+    makes a small residual cheap. This asserts the arithmetic of that trap, and that
+    the engine does not fall into it.
     """
     values, weights = [100.0, 100.0, 100.0], [1 / 3, 1 / 3, 1 / 3]
     cost_rate = 1 - 2**-52
-    reference = float(decimal_root(values, weights, 0.0, cost_rate))
-    assert reference == pytest.approx(240.0, rel=1e-9)
 
-    # The discredited value satisfies the equation to the conservation tolerance.
+    # The discredited value satisfies the equation to well inside the tolerance.
     stale = 256.0
     residual = portfolio._equation_residual(stale, values, weights, 300.0, cost_rate)
     assert abs(residual) <= portfolio.tolerance(300.0)
-    assert abs(stale - reference) / reference > 0.06
+
+    # This particular portfolio is exactly at its targets, so the no-trade clause
+    # answers it outright, at any cost rate, and 256.0 is nowhere near the answer.
+    solution = portfolio.solve_rebalance(
+        {"A": 100.0, "B": 100.0, "C": 100.0},
+        {"A": 1 / 3, "B": 1 / 3, "C": 1 / 3},
+        cost_rate=cost_rate,
+    )
+    assert_settled(solution)
+    assert solution.post_nav == 300.0
+    assert abs(stale - solution.post_nav) > 40.0
+
+
+def test_a_drifted_portfolio_at_the_cost_limit_is_refused_not_guessed():
+    """Where there is a genuine trade to solve, an unusable solve is refused."""
+    cost_rate = 1 - 2**-52
+    values, weights = [40_000.0, 35_000.0, 25_000.0], [1 / 3, 1 / 3, 1 / 3]
+    assert not exactly_at_target(values, weights, 0.0)
 
     with pytest.raises(data.DataContractError) as excinfo:
         portfolio.solve_rebalance(
-            {"A": 100.0, "B": 100.0, "C": 100.0},
+            {"A": 40_000.0, "B": 35_000.0, "C": 25_000.0},
             {"A": 1 / 3, "B": 1 / 3, "C": 1 / 3},
             cost_rate=cost_rate,
         )
     assert excinfo.value.rules == {"portfolio.root_not_representable"}
-    assert "not determined by these inputs" in str(excinfo.value)
 
 
 def test_a_wrong_segment_is_caught_by_self_consistency():
@@ -1664,3 +1711,296 @@ def test_weights_are_still_not_normalized():
     solution = portfolio.solve_rebalance({}, weights, cash=V0, cost_rate=C)
     assert solution.target_weights == weights
     assert math.fsum(solution.target_weights.values()) == math.fsum(weights.values())
+
+
+# --- P2-A: exact multi-asset no-trade states ------------------------------
+
+# The reviewer's reproduction: two assets at 0.3/0.7 of a 99 NAV. The segment quotient
+# lands one ulp below 99, which turned into 1.78e-14 of phantom turnover and a fee on
+# it, at the protocol's own 25 bps.
+TWO_ASSET_SETTLED = ({"A": 0.3 * 99.0, "B": 0.7 * 99.0}, {"A": 0.3, "B": 0.7})
+
+
+@pytest.mark.parametrize("cost_rate", [0.0, 0.0005, 0.0010, 0.0025, 0.25, 0.9, 0.99])
+def test_an_exactly_balanced_two_asset_portfolio_never_trades(cost_rate):
+    """The reproduced defect: no fee, at any valid rate, on an unchanged portfolio."""
+    values, weights = TWO_ASSET_SETTLED
+    assert exactly_at_target(list(values.values()), list(weights.values()), 0.0)
+
+    solution = portfolio.solve_rebalance(values, weights, cost_rate=cost_rate)
+    assert_settled(solution)
+    assert solution.pre_nav == 99.0
+    assert solution.post_nav == 99.0
+    assert solution.post_values["A"] == 0.3 * 99.0
+    assert solution.post_values["B"] == 0.7 * 99.0
+    assert solution.traded_notional_ratio == 0.0
+    assert solution.half_turnover_ratio == 0.0
+
+
+@pytest.mark.parametrize(
+    ("values", "weights"),
+    [
+        ({"A": 50.0, "B": 50.0}, {"A": 0.5, "B": 0.5}),
+        ({"A": 0.3 * 99.0, "B": 0.7 * 99.0}, {"A": 0.3, "B": 0.7}),
+        ({"A": 0.25 * 100.0, "B": 0.75 * 100.0}, {"A": 0.25, "B": 0.75}),
+        (
+            {"A": 100.0, "B": 100.0, "C": 100.0},
+            {"A": 1 / 3, "B": 1 / 3, "C": 1 / 3},
+        ),
+        (
+            {"A": 0.2 * 1000.0, "B": 0.3 * 1000.0, "C": 0.5 * 1000.0},
+            {"A": 0.2, "B": 0.3, "C": 0.5},
+        ),
+        (
+            dict(zip(data.UNIVERSE, [(1 / 9) * 900.0] * 9)),
+            dict.fromkeys(data.UNIVERSE, 1 / 9),
+        ),
+        (
+            dict(zip(data.UNIVERSE, [(1 / 9) * 100_000.0] * 9)),
+            dict.fromkeys(data.UNIVERSE, 1 / 9),
+        ),
+    ],
+)
+@pytest.mark.parametrize("cost_rate", [0.0, 0.0010, 0.0025, 0.5, 0.99])
+def test_exactly_balanced_portfolios_of_any_size_never_trade(values, weights, cost_rate):
+    """Two, three and nine assets, including floating-point thirds and ninths."""
+    if not exactly_at_target(list(values.values()), list(weights.values()), 0.0):
+        pytest.skip("these fractions do not land exactly on target in binary")
+    solution = portfolio.solve_rebalance(values, weights, cost_rate=cost_rate)
+    assert_settled(solution)
+    for ticker, value in values.items():
+        assert solution.post_values[ticker] == value
+    assert solution.pre_nav == math.fsum(values.values())
+
+
+def test_a_portfolio_one_ulp_from_target_still_trades():
+    """Exact equality, not an approximate threshold: a real trade is still charged."""
+    values, weights = TWO_ASSET_SETTLED
+    nudged = dict(values)
+    nudged["A"] = math.nextafter(values["A"], math.inf)
+    assert nudged["A"] != values["A"]
+    assert not exactly_at_target(list(nudged.values()), list(weights.values()), 0.0)
+
+    solution = portfolio.solve_rebalance(nudged, weights, cost_rate=C)
+    assert solution.traded_notional > 0.0
+    assert solution.fee > 0.0
+    assert solution.fee == pytest.approx(C * solution.traded_notional, rel=EXACT)
+    # The trade is one ulp of NAV, so its fee is far below an ulp of NAV too: V_plus
+    # cannot be told from V_minus at this scale and may land either side of it. What
+    # matters is that the trade was charged for rather than suppressed.
+    assert solution.post_nav == pytest.approx(
+        solution.pre_nav - solution.fee, abs=solution.root_accuracy_bound
+    )
+    assert abs(solution.cash_residual) <= portfolio.tolerance(solution.pre_nav)
+
+
+def test_a_slightly_drifted_portfolio_performs_its_genuine_trades():
+    """One percent of drift is a real rebalance, not a no-trade state."""
+    solution = portfolio.solve_rebalance({"A": 29.0, "B": 70.0}, {"A": 0.3, "B": 0.7}, cost_rate=C)
+    assert not exactly_at_target([29.0, 70.0], [0.3, 0.7], 0.0)
+    pre_nav = 99.0
+    assert solution.pre_nav == pytest.approx(pre_nav, rel=EXACT)
+    # Independently: A must be bought and B sold, and the fee is on both legs.
+    assert solution.trades["A"] > 0.0
+    assert solution.trades["B"] < 0.0
+    expected_notional = abs(0.3 * solution.post_nav - 29.0) + abs(0.7 * solution.post_nav - 70.0)
+    assert solution.traded_notional == pytest.approx(expected_notional, rel=1e-12)
+    assert solution.fee == pytest.approx(C * expected_notional, rel=EXACT)
+    assert solution.post_nav == pytest.approx(pre_nav - solution.fee, rel=1e-12)
+
+
+def test_unchanged_targets_after_drift_still_rebalance():
+    """Fixture B's property survives the no-trade path: drift is not a settled state."""
+    solution = portfolio.solve_rebalance(
+        {"A": 40_000.0, "B": 35_000.0, "C": 25_000.0},
+        {"A": 1 / 3, "B": 1 / 3, "C": 1 / 3},
+        cost_rate=C,
+    )
+    assert not exactly_at_target([40_000.0, 35_000.0, 25_000.0], [1 / 3] * 3, 0.0)
+    assert solution.post_nav == pytest.approx(DRIFT_NAV, rel=EXACT)
+    assert solution.fee == pytest.approx(DRIFT_FEE, rel=EXACT)
+    assert solution.traded_notional == pytest.approx(16_672.224075, abs=1e-6)
+
+
+def test_entry_and_replacement_are_not_mistaken_for_no_trade_states():
+    """Cash waiting to be invested is a purchase, and a disjoint target is a trade."""
+    entry = portfolio.solve_rebalance({}, THIRDS, cash=V0, cost_rate=C)
+    assert entry.fee == pytest.approx(ENTRY_FEE, rel=EXACT)
+    assert entry.traded_notional == pytest.approx(ENTRY_NAV, rel=EXACT)
+
+    # Even holding exact target values, cash on the side must still be invested.
+    with_cash = portfolio.solve_rebalance(
+        {"A": 50.0, "B": 50.0}, {"A": 0.5, "B": 0.5}, cash=10.0, cost_rate=C
+    )
+    assert with_cash.traded_notional > 0.0
+    assert with_cash.fee > 0.0
+    assert abs(with_cash.cash_residual) <= portfolio.tolerance(with_cash.pre_nav)
+
+    replacement = portfolio.solve_rebalance(
+        {"A": 30_000.0, "B": 45_000.0, "C": 25_000.0},
+        {"D": 1 / 3, "E": 1 / 3, "F": 1 / 3},
+        cost_rate=C,
+    )
+    assert replacement.post_nav == pytest.approx(REPLACEMENT_NAV, rel=EXACT)
+    assert replacement.fee == pytest.approx(REPLACEMENT_FEE, rel=EXACT)
+
+
+def test_a_no_trade_state_invents_no_cash_or_holdings():
+    """Nothing is funded from outside, and nothing is conjured, at any rate."""
+    values, weights = TWO_ASSET_SETTLED
+    for cost_rate in (0.0, C, 0.9, 0.99):
+        solution = portfolio.solve_rebalance(values, weights, cost_rate=cost_rate)
+        assert solution.cash_after == 0.0
+        assert math.fsum(solution.post_values.values()) == math.fsum(values.values())
+        assert all(value >= 0.0 for value in solution.post_values.values())
+        assert solution.post_nav == solution.pre_nav
+
+
+def test_a_settled_ledger_charges_only_entry_and_liquidation(portfolio_calendar, first_sessions):
+    """Through the engine: flat prices and unchanged targets add no middle fee."""
+    ledger = ledger_for(
+        portfolio_calendar,
+        close_fn=flat_close(),
+        schedule={"2010-01": THIRDS, "2010-02": THIRDS, "2010-03": THIRDS},
+        liquidation=first_sessions["2010-04"],
+    )
+    rebalances = ledger.cost_events.loc[
+        ledger.cost_events["event_type"] == portfolio.EVENT_REBALANCE
+    ]
+    assert len(rebalances) == 2
+    assert (rebalances["traded_notional"] == 0.0).all()
+    assert (rebalances["fee"] == 0.0).all()
+    assert (rebalances["pre_nav"] == rebalances["post_nav"]).all()
+    assert ledger.total_fees == pytest.approx(2 * ENTRY_FEE, rel=EXACT)
+    assert ledger.final_cash == pytest.approx(ROUND_TRIP_CASH, rel=EXACT)
+
+
+# --- P2-B: the slope is checked before it is divided by -------------------
+
+# A weight sum two ulps above 1 -- well inside the 1e-13 gate -- drives the all-sells
+# slope to exactly zero at this cost rate.
+ZERO_SLOPE_WEIGHTS = {"A": 0.5000000000000002, "B": 0.5}
+ZERO_SLOPE_RATE = 1 - 2**-52
+
+
+def test_the_zero_slope_case_is_reachable_through_valid_inputs():
+    """Guards the test below: these inputs pass every other gate."""
+    total = math.fsum(ZERO_SLOPE_WEIGHTS.values())
+    assert abs(total - 1.0) <= portfolio.WEIGHT_SUM_TOLERANCE
+    assert 0.0 <= ZERO_SLOPE_RATE < 1.0
+    _, slope = portfolio._segment_terms(
+        [50.0, 50.0], list(ZERO_SLOPE_WEIGHTS.values()), 0.0, ZERO_SLOPE_RATE, 10.0
+    )
+    assert slope == 0.0
+    assert not portfolio._usable_slope(slope, total)
+
+
+def test_a_zero_slope_is_refused_structurally_not_by_zero_division():
+    """The reproduced defect raised ZeroDivisionError out of a private helper."""
+    with pytest.raises(data.DataContractError) as excinfo:
+        portfolio.solve_rebalance(
+            {"A": 50.0, "B": 50.0}, ZERO_SLOPE_WEIGHTS, cost_rate=ZERO_SLOPE_RATE
+        )
+    assert excinfo.value.rules == {"portfolio.root_not_representable"}
+    assert "slope" in str(excinfo.value)
+
+
+def test_segment_terms_never_divides():
+    """The terms come back unreduced, so no caller can be surprised by the slope."""
+    numerator, slope = portfolio._segment_terms(
+        [50.0, 50.0], list(ZERO_SLOPE_WEIGHTS.values()), 0.0, ZERO_SLOPE_RATE, 10.0
+    )
+    assert math.isfinite(numerator)
+    assert slope == 0.0  # would have raised ZeroDivisionError had it divided
+
+
+@pytest.mark.parametrize(
+    "slope",
+    [0.0, -0.0, -1e-16, -1e-3, -1.0, float("nan"), float("inf"), float("-inf")],
+)
+def test_unusable_slopes_are_rejected(slope):
+    """Zero, negative and nonfinite slopes are all unusable, by one predicate."""
+    assert not portfolio._usable_slope(slope, 1.0)
+
+
+@pytest.mark.parametrize("slope", [1e-14, 1e-9, 1e-3, 0.5, 1.0, 2.0])
+def test_small_but_conditioned_slopes_are_kept(slope):
+    """A small slope is not by itself a refusal: only one at the noise floor is."""
+    assert portfolio._usable_slope(slope, 1.0)
+    assert slope > portfolio._CONDITION_ULPS * sys.float_info.epsilon
+
+
+def test_a_negative_slope_segment_cannot_supply_the_root():
+    """With a weight sum above 1 near the limit, some segments slope downwards.
+
+    Those segments contradict the strictly increasing equation the contract relies on,
+    so they cannot have produced its root. They are passed over, and the root that is
+    returned comes from a sound segment and matches the Decimal reference.
+    """
+    weights = {"A": 0.5 + 1e-14, "B": 0.5}
+    values = {"A": 50.0, "B": 50.0}
+    total = math.fsum(weights.values())
+    assert abs(total - 1.0) <= portfolio.WEIGHT_SUM_TOLERANCE
+
+    downward = [
+        pivot
+        for pivot in (0.0, 25.0, 50.0, 75.0, 100.0)
+        if portfolio._segment_terms(
+            list(values.values()), list(weights.values()), 0.0, ZERO_SLOPE_RATE, pivot
+        )[1]
+        <= 0.0
+    ]
+    assert downward, "expected at least one downward-sloping segment"
+
+    solution = portfolio.solve_rebalance(values, weights, cost_rate=ZERO_SLOPE_RATE)
+    assert solution.slope > 0.0
+    reference = decimal_root(list(values.values()), list(weights.values()), 0.0, ZERO_SLOPE_RATE)
+    error_dollars = float(abs(Decimal(solution.post_nav) - reference))
+    assert error_dollars <= solution.root_accuracy_bound
+    assert abs(solution.cash_residual) <= portfolio.tolerance(solution.pre_nav)
+
+
+def test_an_exact_no_trade_state_survives_an_ill_conditioned_segment():
+    """The interaction the review flags: recognition comes before the gates.
+
+    At this cost rate the segment through an at-target portfolio has a slope at the
+    noise floor, and solving it would be refused. The state needs no solve, so it is
+    answered exactly instead of rejected for the conditioning of a calculation that
+    was never required.
+    """
+    values, weights = {"A": 50.0, "B": 50.0}, {"A": 0.5, "B": 0.5}
+    _, slope = portfolio._segment_terms([50.0, 50.0], [0.5, 0.5], 0.0, ZERO_SLOPE_RATE, 10.0)
+    assert not portfolio._usable_slope(slope, 1.0)
+
+    solution = portfolio.solve_rebalance(values, weights, cost_rate=ZERO_SLOPE_RATE)
+    assert_settled(solution)
+    assert solution.post_nav == 100.0
+    # The equation is satisfied exactly at V_minus, which is why no solve was needed.
+    assert (
+        portfolio._equation_residual(100.0, [50.0, 50.0], [0.5, 0.5], 100.0, ZERO_SLOPE_RATE) == 0.0
+    )
+
+
+@pytest.mark.parametrize("cost_rate", [1 - 2**-52, 1 - 2**-53, math.nextafter(1.0, 0.0)])
+def test_the_highest_representable_fees_either_solve_or_refuse_cleanly(cost_rate):
+    """No NaN, no infinity, no unstructured error at the top of the valid domain."""
+    assert 0.0 <= cost_rate < 1.0
+    try:
+        solution = portfolio.solve_rebalance(
+            {"A": 30_000.0, "B": 45_000.0, "C": 25_000.0},
+            {"D": 1 / 3, "E": 1 / 3, "F": 1 / 3},
+            cost_rate=cost_rate,
+        )
+    except data.DataContractError as error:
+        assert error.rules == {"portfolio.root_not_representable"}
+        return
+    assert math.isfinite(solution.post_nav)
+    assert math.isfinite(solution.fee)
+    assert solution.post_nav >= 0.0
+    reference = decimal_root(
+        [30_000.0, 45_000.0, 25_000.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 1 / 3, 1 / 3, 1 / 3],
+        0.0,
+        cost_rate,
+    )
+    assert float(abs(Decimal(solution.post_nav) - reference)) <= solution.root_accuracy_bound

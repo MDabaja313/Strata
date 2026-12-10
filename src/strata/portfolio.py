@@ -288,9 +288,12 @@ def _segment_terms(
     the only error is one rounding per product. Collapsing the weights into a sum first
     would round twice and, where the denominator is small, that rounding is amplified.
 
-    Returns the root and the segment's slope. The slope is the denominator, and it is
-    what the caller needs to judge the root: it is the factor by which any uncertainty
-    in the inputs is amplified into the answer.
+    Returns the two lines unreduced: the numerator and the slope. The division is left
+    to the caller, which must first decide with :func:`_usable_slope` whether the slope
+    can be divided by at all. The contract's monotonicity argument gives a slope of at
+    least ``1 - c``, but that argument assumes the weights sum to exactly 1; a sum an
+    ulp or two above it can drive the slope to zero or negative near the cost limit,
+    and dividing by it would turn a broken premise into a plausible-looking number.
     """
     numerator = math.fsum(
         [
@@ -310,18 +313,36 @@ def _segment_terms(
             ),
         ]
     )
-    return numerator / slope, slope
+    return numerator, slope
 
 
-def _segment_root(
-    values: Sequence[float],
-    weights: Sequence[float],
-    cash: float,
-    cost: float,
-    pivot: float,
-) -> float:
-    """The root alone of :func:`_segment_terms`."""
-    return _segment_terms(values, weights, cash, cost, pivot)[0]
+def _usable_slope(slope: float, total_weight: float) -> bool:
+    """Whether a segment's slope can be divided by to give a meaningful root.
+
+    A usable slope is finite and strictly above the noise floor of the weights
+    themselves. That rejects three things at once: an exactly zero slope, which would
+    raise :class:`ZeroDivisionError`; a negative slope, which contradicts the strictly
+    increasing equation the contract relies on and so cannot have produced its root;
+    and a slope so small that the root is no longer determined by the inputs.
+    """
+    return math.isfinite(slope) and slope > _CONDITION_ULPS * _EPSILON * max(total_weight, 1.0)
+
+
+def _already_at_target(
+    values: Sequence[float], weights: Sequence[float], cash: float, pre_nav: float
+) -> bool:
+    """Whether the portfolio already holds exactly its targets, to the last bit.
+
+    The contract's no-trade case: ``v_i = w_i * V_minus`` for every asset, with no cash
+    waiting to be invested. Then ``V_plus = V_minus``, every signed trade is zero, and
+    so are the traded notional and the fee, at any cost rate.
+
+    The comparison is exact float equality, deliberately. An approximate test would
+    suppress genuine small trades, which the contract requires to be charged for; this
+    one recognizes only the state where the arithmetic that follows must give zero.
+    Cash must be zero too: cash waiting to be invested is a real purchase.
+    """
+    return cash == 0.0 and all(weight * pre_nav == value for value, weight in zip(values, weights))
 
 
 def _bisect_root(
@@ -358,15 +379,17 @@ def _solve_post_cost_nav(
     The equation is piecewise linear in ``V``, bending only where an asset switches
     between being bought and being sold, at ``V = v_i / w_i``. Those breakpoints are
     enumerated in order and each segment is solved in closed form by
-    :func:`_segment_root`; the root of the segment it actually lies in is the root of
+    :func:`_segment_terms`; the root of the segment it actually lies in is the root of
     the whole equation, which is the criterion used to choose it. The result is solved
     rather than iterated to a tolerance, and deterministic: no search order, no
     starting guess, no optimizer.
 
-    Containment is tested with a few ulps of slack, because a root sitting exactly on a
-    breakpoint may be computed a bit either side of it. The returned value is never
-    clamped into a segment: a root a few ulps outside its segment *is* that breakpoint,
-    and moving it would report a number the equation did not give.
+    A segment whose slope is not usable is passed over rather than divided by, so no
+    segment can contribute a root derived from a zero, negative, or unconditioned
+    denominator. Containment is tested with a few ulps of slack, because a root sitting
+    exactly on a breakpoint may be computed a bit either side of it. The returned value
+    is never clamped into a segment: a root a few ulps outside its segment *is* that
+    breakpoint, and moving it would report a number the equation did not give.
     """
     if cost == 0.0:
         # The fee term vanishes and the equation collapses to V = V_minus.
@@ -380,11 +403,15 @@ def _solve_post_cost_nav(
         }
     )
     points = [0.0, *breakpoints, pre_nav]
+    total_weight = math.fsum(weights)
 
     for lower, upper in zip(points, points[1:]):
         if not lower < upper:
             continue
-        root = _segment_root(values, weights, cash, cost, 0.5 * (lower + upper))
+        numerator, slope = _segment_terms(values, weights, cash, cost, 0.5 * (lower + upper))
+        if not _usable_slope(slope, total_weight):
+            continue
+        root = numerator / slope
         slack = _SEGMENT_SLACK_ULPS * _EPSILON * max(abs(lower), abs(upper), 1.0)
         if lower - slack <= root <= upper + slack:
             return root
@@ -431,7 +458,21 @@ def solve_rebalance(
             f"pre-trade NAV must be positive to rebalance; it is {pre_nav}",
         )
 
-    post_nav = _solve_post_cost_nav(values, weights, cash_before, pre_nav, cost_rate)
+    total_weight = math.fsum(weights)
+    settled = _already_at_target(values, weights, cash_before, pre_nav)
+    if settled:
+        # Nothing to solve. The contract's answer for a portfolio already holding its
+        # targets is V_plus = V_minus, and taking it directly makes every trade
+        # identically zero. A general quotient would not: the exact root is a ratio of
+        # two rounded sums, so it lands an ulp either side of V_minus, and that ulp
+        # becomes a few femtodollars of phantom turnover and a fee charged on it. The
+        # test is exact equality per asset, so a portfolio one ulp away from its
+        # targets is still rebalanced for real.
+        post_nav = pre_nav
+        conditioning = 1.0
+    else:
+        post_nav = _solve_post_cost_nav(values, weights, cash_before, pre_nav, cost_rate)
+
     trades = [weight * post_nav - value for value, weight in zip(values, weights)]
     traded_notional = math.fsum(abs(trade) for trade in trades)
     fee = cost_rate * traded_notional
@@ -439,61 +480,68 @@ def solve_rebalance(
     cash_after = cash_before - math.fsum(trades) - fee
     root_residual = _equation_residual(post_nav, values, weights, pre_nav, cost_rate)
 
-    # Accuracy of the value, checked before conservation of the dollars. Near the cost
-    # limit the equation's slope falls towards 1 - c, so a root wrong by orders of
-    # magnitude still satisfies the equation to well within the conservation tolerance.
-    # Neither of the two gates below can be replaced by the residual.
-    restated, _ = _segment_terms(values, weights, cash_before, cost_rate, post_nav)
-    total_weight = math.fsum(weights)
-
-    # Gate one: conditioning. The slope is what amplifies input uncertainty into the
-    # root, and the weights are themselves only known to about one ulp. Once the slope
-    # falls to that noise floor the root is no longer determined by the inputs at all,
-    # whichever value the arithmetic happens to produce. The slopes just either side of
-    # the root are checked too: a root sitting on a breakpoint has a kink under it, and
-    # there the branch below can be at the noise floor while the branch above is not.
-    noise_floor = _CONDITION_ULPS * _EPSILON * max(total_weight, 1.0)
-    reach = _SEGMENT_SLACK_ULPS * _EPSILON * max(abs(post_nav), 1.0)
-    adjacent = (
-        max(post_nav - reach, 0.0),
-        post_nav,
-        min(post_nav + reach, pre_nav),
-    )
-    conditioning = min(
-        _segment_terms(values, weights, cash_before, cost_rate, pivot)[1] for pivot in adjacent
-    )
-    if conditioning <= noise_floor:
-        _raise(
-            "portfolio",
-            "root_not_representable",
-            (
-                f"at cost rate {cost_rate!r} the equation's slope at or beside the root is "
-                f"{conditioning!r}, at or below the {noise_floor!r} noise floor of the "
-                "target weights themselves, so the post-cost NAV is not determined by "
-                "these inputs in double precision. No value is returned rather than a "
-                "misleading one"
-            ),
+    if not settled:
+        # Accuracy of the value, checked before conservation of the dollars. Near the
+        # cost limit the equation's slope falls towards 1 - c, so a root wrong by orders
+        # of magnitude still satisfies the equation to well within the conservation
+        # tolerance. Neither gate below can be replaced by the residual. Neither is
+        # applied to a settled portfolio: those gates vouch for a solved quotient, and
+        # a state recognized exactly has none to vouch for.
+        restated_numerator, restated_slope = _segment_terms(
+            values, weights, cash_before, cost_rate, post_nav
         )
 
-    # Gate two: self-consistency, allowing for that conditioning. The true root is a
-    # fixed point -- solving the segment the root itself lies in must return it -- so a
-    # root taken from the wrong segment does not come back. The slope sets how far a
-    # correct root may legitimately move.
-    disagreement = abs(restated - post_nav)
-    accuracy_limit = _ROOT_ACCURACY_ULPS * _EPSILON * max(abs(post_nav), 1.0) / conditioning
-    if disagreement > accuracy_limit:
-        _raise(
-            "portfolio",
-            "root_not_representable",
-            (
-                f"the post-cost NAV {post_nav!r} does not re-derive from its own buy/sell "
-                f"pattern: it moves to {restated!r}, by {disagreement!r}, above the "
-                f"{accuracy_limit!r} a slope of {conditioning!r} permits. At cost rate "
-                f"{cost_rate!r} on a pre-trade NAV of {pre_nav!r} the root is not "
-                "representable to the accuracy this contract requires, so no value is "
-                "returned rather than a misleading one"
-            ),
+        # Gate one: conditioning. The slope is what amplifies input uncertainty into the
+        # root, and the weights are themselves only known to about one ulp. Once the
+        # slope falls to that noise floor the root is no longer determined by the inputs
+        # at all, whichever value the arithmetic happens to produce. The slopes just
+        # either side of the root are checked too: a root sitting on a breakpoint has a
+        # kink under it, and there the branch below can be at the noise floor while the
+        # branch above is not.
+        noise_floor = _CONDITION_ULPS * _EPSILON * max(total_weight, 1.0)
+        reach = _SEGMENT_SLACK_ULPS * _EPSILON * max(abs(post_nav), 1.0)
+        adjacent = (
+            max(post_nav - reach, 0.0),
+            post_nav,
+            min(post_nav + reach, pre_nav),
         )
+        conditioning = min(
+            _segment_terms(values, weights, cash_before, cost_rate, pivot)[1] for pivot in adjacent
+        )
+        if not _usable_slope(conditioning, total_weight):
+            _raise(
+                "portfolio",
+                "root_not_representable",
+                (
+                    f"at cost rate {cost_rate!r} the equation's slope at or beside the root "
+                    f"is {conditioning!r}, which is not a slope this equation can be solved "
+                    f"through: it is zero, negative, or at or below the {noise_floor!r} "
+                    "noise floor of the target weights themselves. The post-cost NAV is "
+                    "not determined by these inputs in double precision, so no value is "
+                    "returned rather than a misleading one"
+                ),
+            )
+
+        # Gate two: self-consistency, allowing for that conditioning. The true root is a
+        # fixed point -- solving the segment the root itself lies in must return it -- so
+        # a root taken from the wrong segment does not come back. The slope sets how far
+        # a correct root may legitimately move. Gate one has already established that
+        # this slope can be divided by.
+        disagreement = abs(restated_numerator / restated_slope - post_nav)
+        accuracy_limit = _ROOT_ACCURACY_ULPS * _EPSILON * max(abs(post_nav), 1.0) / conditioning
+        if disagreement > accuracy_limit:
+            _raise(
+                "portfolio",
+                "root_not_representable",
+                (
+                    f"the post-cost NAV {post_nav!r} does not re-derive from its own "
+                    f"buy/sell pattern: it moves by {disagreement!r}, above the "
+                    f"{accuracy_limit!r} a slope of {conditioning!r} permits. At cost rate "
+                    f"{cost_rate!r} on a pre-trade NAV of {pre_nav!r} the root is not "
+                    "representable to the accuracy this contract requires, so no value is "
+                    "returned rather than a misleading one"
+                ),
+            )
 
     limit = tolerance(pre_nav)
     if abs(root_residual) > limit:
