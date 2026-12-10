@@ -519,3 +519,109 @@ def monthly_boundaries(
 def portfolio_calendar() -> pd.DataFrame:
     """A pinned calendar covering the portfolio fixtures' execution boundaries."""
     return data.build_session_calendar(PORTFOLIO_CALENDAR_START, PORTFOLIO_CALENDAR_END)
+
+
+# ---------------------------------------------------------------------------
+# STR-008 baseline strategy builders
+# ---------------------------------------------------------------------------
+
+# Long enough to hold every January 2010 development boundary through the January
+# 2018 terminal exit, which is what the schedule-shape tests check. No prices are
+# built over it: it exists so boundaries come from the pinned calendar.
+DEVELOPMENT_CALENDAR_START = "2009-12-01"
+DEVELOPMENT_CALENDAR_END = "2018-04-30"
+
+# A short window spanning the development/holdout seam, for showing that an
+# independently started portfolio begins in cash. Its prices are synthetic; no real
+# holdout price, return, or outcome is read anywhere in the suite.
+CONTINUITY_CALENDAR_START = "2017-09-01"
+CONTINUITY_CALENDAR_END = "2018-03-31"
+
+
+def stepped_close(step_session: str, ratios: Mapping[str, float], *, base: float = 100.0):
+    """Flat at ``base``, then ``base * ratios[ticker]`` from ``step_session`` onward.
+
+    One step on one known session makes each holding's drift a single stated ratio, so
+    the pre-trade value vector at the next boundary is exactly derivable by hand. A
+    ticker without a stated ratio does not move.
+    """
+    boundary = pd.Timestamp(step_session)
+
+    def close(ticker: str, session: pd.Timestamp, index: int) -> float:
+        if session < boundary:
+            return base
+        return base * float(ratios.get(ticker, 1.0))
+
+    return close
+
+
+def momentum_feature_table(
+    calendar: pd.DataFrame, scores: Mapping[str, Mapping[str, float]]
+) -> pd.DataFrame:
+    """Build an STR-005-shaped feature table stating ``mom_12_skip1`` outright.
+
+    ``scores`` maps a ``YYYY-MM`` entry month to that month's nine momentum scores.
+    The other five features are finite placeholders: momentum ranks ``mom_12_skip1``
+    alone, so stating a score vector is how a ranking expectation is stated. Every
+    decision timestamp comes from :func:`strata.features.decision_timing`, so the
+    table carries the pinned calendar's own cutoff and execution instants.
+    """
+    rows: list[dict[str, object]] = []
+    for month, cohort in scores.items():
+        timing = features.decision_timing(calendar, pd.Timestamp(f"{month}-01"))
+        for ticker, score in cohort.items():
+            rows.append(
+                {
+                    "ticker": ticker,
+                    "entry_month": timing.entry_month,
+                    "signal_month": timing.signal_month,
+                    "signal_session": timing.signal_session,
+                    "feature_asof": timing.feature_asof,
+                    "entry_session": timing.entry_session,
+                    "execution_at": timing.execution_at,
+                    "mom_12_skip1": float(score),
+                    "mom_6_skip1": 0.0,
+                    "return_3m": 0.0,
+                    "return_1m": 0.0,
+                    "volatility_63": 0.1,
+                    "distance_high_252": -0.01,
+                }
+            )
+    frame = pd.DataFrame(rows, columns=list(features.FEATURES_COLUMNS))
+    return _observation_dtypes(
+        frame,
+        ("entry_month", "signal_month", "signal_session", "entry_session"),
+        ("feature_asof", "execution_at"),
+        features.FEATURE_NAMES,
+    )
+
+
+def descending_scores(order: Sequence[str], *, top: float = 0.10, step: float = 0.01):
+    """Scores that rank ``order`` first to last, strictly and without ties."""
+    return {ticker: top - step * position for position, ticker in enumerate(order)}
+
+
+@pytest.fixture(scope="session")
+def development_calendar() -> pd.DataFrame:
+    """A pinned calendar covering every development boundary and the January 2018 exit."""
+    return data.build_session_calendar(DEVELOPMENT_CALENDAR_START, DEVELOPMENT_CALENDAR_END)
+
+
+@pytest.fixture(scope="session")
+def continuity_calendar() -> pd.DataFrame:
+    """A pinned calendar spanning the development/holdout seam, for continuity fixtures."""
+    return data.build_session_calendar(CONTINUITY_CALENDAR_START, CONTINUITY_CALENDAR_END)
+
+
+# A window whose July entry session is both the first session of its month and an
+# early close: July 1-2, 2017 fell on a weekend, so July 3 opened the month and the
+# exchange closed at 13:00. It is how the approved cutoff rule is tested against a
+# real early close rather than an assumed 16:00.
+EARLY_CLOSE_CALENDAR_START = "2017-06-01"
+EARLY_CLOSE_CALENDAR_END = "2017-08-31"
+
+
+@pytest.fixture(scope="session")
+def early_close_calendar() -> pd.DataFrame:
+    """A pinned calendar whose July 2017 entry session is an early close."""
+    return data.build_session_calendar(EARLY_CLOSE_CALENDAR_START, EARLY_CLOSE_CALENDAR_END)
