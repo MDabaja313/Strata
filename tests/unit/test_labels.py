@@ -215,6 +215,131 @@ def test_duplicate_entry_months_are_rejected(label_prices, feature_calendar):
     assert excinfo.value.rules == {"labels.duplicate_key"}
 
 
+# --- approved universe membership ----------------------------------------
+
+# The ranking cohort is fixed, so counting tickers is not enough: most of the requests
+# below hold nine distinct tickers and are still not the approved universe. A different
+# ordering of the approved nine, by contrast, is the same cohort.
+APPROVED = data.UNIVERSE
+SHUFFLED_UNIVERSE = ("XLK", "XLY", "XLB", "XLU", "XLF", "XLV", "XLE", "XLP", "XLI")
+
+# Hand-stated from COHORT_RETURNS: dropping XLY leaves 0.00 + 0.25 + ... + 1.75 = 7.00.
+EIGHT_ETF_SUM = 7.00
+SPY_RETURN = 99.0
+# The mean a cohort of those eight plus SPY would have had. It is not 1.00, which is why
+# the substitution has to be rejected rather than demeaned.
+SUBSTITUTED_MEAN = (EIGHT_ETF_SUM + SPY_RETURN) / 9.0
+
+
+def test_the_membership_fixtures_are_what_they_claim():
+    """Guards the cases below: a permutation, and a sum stated by hand."""
+    assert sorted(SHUFFLED_UNIVERSE) == sorted(APPROVED)
+    assert SHUFFLED_UNIVERSE != APPROVED
+    assert sum(COHORT_RETURNS[ticker] for ticker in APPROVED[:-1]) == EIGHT_ETF_SUM
+    assert APPROVED[-1] == "XLY"
+
+
+def test_the_approved_universe_in_canonical_order_is_accepted(label_prices, feature_calendar):
+    frame = features.build_labels(
+        label_prices,
+        calendar=feature_calendar,
+        entry_months=[ENTRY_MONTH],
+        tickers=APPROVED,
+    )
+    assert list(frame["ticker"]) == list(APPROVED)
+    observed = dict(zip(frame["ticker"], frame["relative_label"], strict=True))
+    for ticker, raw in COHORT_RETURNS.items():
+        assert observed[ticker] == pytest.approx(raw - COHORT_MEAN, abs=1e-12), ticker
+
+
+def test_a_reordered_approved_universe_is_the_same_cohort(label_prices, feature_calendar):
+    """Membership is compared without regard to order, and results do not depend on it."""
+    canonical = features.build_labels(
+        label_prices,
+        calendar=feature_calendar,
+        entry_months=[ENTRY_MONTH],
+        tickers=APPROVED,
+    )
+    shuffled = features.build_labels(
+        label_prices,
+        calendar=feature_calendar,
+        entry_months=[ENTRY_MONTH],
+        tickers=SHUFFLED_UNIVERSE,
+    )
+    pd.testing.assert_frame_equal(canonical, shuffled)
+    assert float(shuffled["raw_return"].mean()) == pytest.approx(COHORT_MEAN, abs=1e-12)
+
+
+def test_substituting_spy_for_xly_is_rejected(feature_calendar):
+    """The reviewer's reproduction: nine distinct tickers, one of them the benchmark."""
+    returns = dict(COHORT_RETURNS)
+    returns["SPY"] = SPY_RETURN
+    prices = synthetic_prices(
+        feature_calendar, tickers=(*APPROVED, "SPY"), close_fn=label_close(returns)
+    )
+    substituted = (*APPROVED[:-1], "SPY")
+    assert len(set(substituted)) == features.COHORT_SIZE
+
+    with pytest.raises(data.DataContractError) as excinfo:
+        features.build_labels(
+            prices,
+            calendar=feature_calendar,
+            entry_months=[ENTRY_MONTH],
+            tickers=substituted,
+        )
+    assert excinfo.value.rules == {"labels.incomplete_cohort"}
+    message = str(excinfo.value)
+    assert "missing: XLY" in message
+    assert "unexpected: SPY" in message
+    assert "benchmark" in message
+
+    # The approved cohort over the same prices is unaffected, and no label was demeaned
+    # by the mean the substituted cohort would have produced.
+    labels = features.build_labels(prices, calendar=feature_calendar, entry_months=[ENTRY_MONTH])
+    assert sorted(labels["ticker"]) == sorted(APPROVED)
+    assert float(labels["raw_return"].mean()) == pytest.approx(COHORT_MEAN, abs=1e-12)
+    assert SUBSTITUTED_MEAN == pytest.approx(11.777777777777779, abs=1e-12)
+    observed = dict(zip(labels["ticker"], labels["relative_label"], strict=True))
+    for ticker in APPROVED[:-1]:
+        raw = COHORT_RETURNS[ticker]
+        assert observed[ticker] == pytest.approx(raw - COHORT_MEAN, abs=1e-12), ticker
+        assert abs(observed[ticker] - (raw - SUBSTITUTED_MEAN)) > 1.0, ticker
+
+
+@pytest.mark.parametrize(
+    ("tickers", "expected_keys"),
+    [
+        pytest.param((*APPROVED[:-1], "SPY"), ("missing|XLY", "unexpected|SPY"), id="spy_for_xly"),
+        pytest.param(
+            (*APPROVED[:-1], "QQQ"), ("missing|XLY", "unexpected|QQQ"), id="unsupported_for_xly"
+        ),
+        pytest.param(APPROVED[:-1], ("missing|XLY",), id="xly_absent"),
+        pytest.param((*APPROVED, "XLB"), ("duplicate|XLB",), id="duplicate_request"),
+        pytest.param(
+            (*APPROVED[:-1], "XLB"), ("missing|XLY", "duplicate|XLB"), id="duplicate_hiding_a_gap"
+        ),
+        pytest.param((), tuple(f"missing|{ticker}" for ticker in APPROVED), id="empty_request"),
+    ],
+)
+def test_only_the_approved_universe_builds_labels(
+    label_prices, feature_calendar, tickers, expected_keys
+):
+    with pytest.raises(data.DataContractError) as excinfo:
+        features.build_labels(
+            label_prices,
+            calendar=feature_calendar,
+            entry_months=[ENTRY_MONTH],
+            tickers=tickers,
+        )
+    assert excinfo.value.rules == {"labels.incomplete_cohort"}
+    assert excinfo.value.violations[0].keys == expected_keys
+
+
+# An approved cohort whose execution prices are incomplete is still rejected; see
+# test_a_missing_entry_price_rejects_the_whole_cohort and its exit-side counterpart
+# above, which exercise the completeness checks the membership check runs before.
+
+
 # --- temporal leakage -----------------------------------------------------
 
 
@@ -341,3 +466,97 @@ def test_joining_mismatched_keys_is_rejected(label_prices, feature_calendar):
         features.join_observations(frame[frame["ticker"] != "XLB"], labels)
     assert excinfo.value.rules == {"observations.unmatched_keys"}
     assert "XLB|2010-01" in str(excinfo.value)
+
+
+# --- shared decision timestamps ------------------------------------------
+
+
+@pytest.fixture
+def observation_tables(label_prices, feature_calendar):
+    """The feature and label tables for one entry month, as the audit view joins them."""
+    frame = features.build_features(
+        label_prices, calendar=feature_calendar, entry_months=[ENTRY_MONTH]
+    )
+    labels = features.build_labels(
+        label_prices, calendar=feature_calendar, entry_months=[ENTRY_MONTH]
+    )
+    return frame, labels
+
+
+def test_agreeing_timestamps_join(observation_tables):
+    frame, labels = observation_tables
+    joined = features.join_observations(frame, labels)
+
+    assert len(joined) == features.COHORT_SIZE
+    for column in features.SHARED_TIMESTAMP_COLUMNS:
+        # One surviving copy, the features' own, with no _x/_y suffixing.
+        assert list(joined.columns).count(column) == 1
+        pd.testing.assert_series_equal(joined[column], frame[column])
+    assert list(joined["entry_session"].unique()) == [ENTRY_SESSION]
+
+
+def test_a_conflicting_entry_session_is_rejected(observation_tables):
+    frame, labels = observation_tables
+    tampered = labels.copy()
+    tampered.loc[tampered["ticker"] == "XLF", "entry_session"] = pd.Timestamp("2010-01-05")
+
+    with pytest.raises(data.DataContractError) as excinfo:
+        features.join_observations(frame, tampered)
+    assert excinfo.value.rules == {"observations.timestamp_conflict"}
+    assert excinfo.value.violations[0].keys == ("XLF|2010-01|entry_session",)
+
+
+def test_a_conflicting_execution_timestamp_is_rejected(observation_tables):
+    frame, labels = observation_tables
+    tampered = labels.copy()
+    shifted = tampered["ticker"] == "XLU"
+    tampered.loc[shifted, "execution_at"] = tampered.loc[shifted, "execution_at"] + pd.Timedelta(
+        hours=1
+    )
+
+    with pytest.raises(data.DataContractError) as excinfo:
+        features.join_observations(frame, tampered)
+    assert excinfo.value.rules == {"observations.timestamp_conflict"}
+    assert excinfo.value.violations[0].keys == ("XLU|2010-01|execution_at",)
+
+
+def test_the_same_instant_in_another_offset_is_not_a_conflict(observation_tables):
+    """``execution_at`` is an instant, so its offset spelling is not a disagreement."""
+    frame, labels = observation_tables
+    relabelled = labels.copy()
+    relabelled["execution_at"] = relabelled["execution_at"].dt.tz_convert(data.EXCHANGE_TIMEZONE)
+    assert str(relabelled["execution_at"].dtype.tz) != "UTC"
+
+    joined = features.join_observations(frame, relabelled)
+    assert len(joined) == features.COHORT_SIZE
+    pd.testing.assert_series_equal(joined["execution_at"], frame["execution_at"])
+
+
+def test_labels_missing_a_shared_timestamp_cannot_be_joined(observation_tables):
+    frame, labels = observation_tables
+    with pytest.raises(data.DataContractError) as excinfo:
+        features.join_observations(frame, labels.drop(columns=["execution_at"]))
+    assert excinfo.value.rules == {"labels.required_columns"}
+    assert "execution_at" in str(excinfo.value)
+
+
+def test_duplicate_observation_keys_are_still_rejected(observation_tables):
+    """The unique-key protection is unchanged by the timestamp check."""
+    frame, labels = observation_tables
+    doubled = pd.concat([labels, labels.iloc[[0]]], ignore_index=True)
+    with pytest.raises(data.DataContractError) as excinfo:
+        features.join_observations(frame, doubled)
+    assert excinfo.value.rules == {"labels.duplicate_key"}
+
+
+def test_the_timestamp_check_does_not_leak_labels_into_predictors(observation_tables):
+    """The joined view stays audit-only: labels never reach the predictor matrix."""
+    frame, labels = observation_tables
+    joined = features.join_observations(frame, labels)
+    for column in features.LABEL_VALUE_COLUMNS:
+        assert column in joined.columns
+
+    matrix = features.predictor_matrix(frame)
+    assert list(matrix.columns) == [*features.FEATURES_KEY, *features.FEATURE_NAMES]
+    for column in (*features.LABEL_VALUE_COLUMNS, *features.FUTURE_DEPENDENT_COLUMNS):
+        assert column not in matrix.columns

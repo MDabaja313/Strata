@@ -98,6 +98,11 @@ LABELS_COLUMNS: tuple[str, ...] = (
     *LABEL_VALUE_COLUMNS,
 )
 
+# Decision timestamps both tables carry for the same key. They come from one
+# :func:`decision_timing` call per entry month, so the two tables must agree on them;
+# :func:`join_observations` checks that before dropping the labels' copies.
+SHARED_TIMESTAMP_COLUMNS: tuple[str, ...] = ("entry_session", "execution_at")
+
 # Columns whose value depends on prices after the feature cutoff. None of these may
 # reach a model as an input.
 FUTURE_DEPENDENT_COLUMNS: tuple[str, ...] = (
@@ -500,6 +505,47 @@ def _typed_features(frame: pd.DataFrame) -> pd.DataFrame:
 # --- labels ---------------------------------------------------------------
 
 
+def _require_approved_cohort(tickers: Sequence[str]) -> tuple[str, ...]:
+    """Require exactly the approved ranking universe and return it in canonical order.
+
+    The ranking cohort is fixed by ``docs/research_protocol.md``; label construction
+    is not a place to choose one. Membership is compared as a set, so any ordering of
+    the approved nine is accepted, while a missing, unexpected, or duplicated request
+    is rejected with the offending tickers named. SPY is the benchmark and is
+    therefore rejected here like any other non-member: a cross-sectional mean that
+    included it would not be the cohort's.
+
+    Returning canonical order makes the cohort mean and the emitted rows independent
+    of the request's ordering, not merely equivalent to it.
+    """
+    requested = tuple(str(ticker) for ticker in tickers)
+    approved = frozenset(data.UNIVERSE)
+    seen = set(requested)
+    missing = tuple(ticker for ticker in data.UNIVERSE if ticker not in seen)
+    unexpected = tuple(sorted({ticker for ticker in requested if ticker not in approved}))
+    duplicated = tuple(sorted({ticker for ticker in seen if requested.count(ticker) > 1}))
+    if missing or unexpected or duplicated:
+        problems: list[str] = []
+        keys: list[str] = []
+        for label, group in (
+            ("missing", missing),
+            ("unexpected", unexpected),
+            ("duplicate", duplicated),
+        ):
+            if group:
+                problems.append(f"{label}: {', '.join(group)}")
+                keys.extend(f"{label}|{ticker}" for ticker in group)
+        detail = (
+            f"label construction requires the complete {COHORT_SIZE}-asset cohort, exactly "
+            f"the approved universe ({', '.join(data.UNIVERSE)}) in any order; "
+            f"{'; '.join(problems)}"
+        )
+        if data.BENCHMARK in unexpected:
+            detail += f"; {data.BENCHMARK} is the benchmark and is never a ranking-cohort member"
+        _raise("labels", "incomplete_cohort", detail, keys)
+    return tuple(data.UNIVERSE)
+
+
 def build_labels(
     prices: pd.DataFrame,
     *,
@@ -514,6 +560,10 @@ def build_labels(
     A cohort missing any member is rejected: the cross-sectional mean is never
     computed over a silently reduced set.
 
+    ``tickers`` must be exactly the approved universe (:data:`strata.data.UNIVERSE`),
+    in any order; a substituted, missing, or duplicated ticker is rejected rather
+    than demeaned as if it were the cohort. See :func:`_require_approved_cohort`.
+
     Returned exclusively by this function, never by :func:`build_features`, so label
     values cannot reach a model through the feature path.
     """
@@ -522,18 +572,7 @@ def build_labels(
         _raise("labels", "no_entry_months", "no entry months were requested")
     if len(set(months)) != len(months):
         _raise("labels", "duplicate_key", "entry months contain duplicates")
-    requested = tuple(dict.fromkeys(tickers))
-    if len(requested) != COHORT_SIZE:
-        _raise(
-            "labels",
-            "incomplete_cohort",
-            (
-                f"label construction requires the complete {COHORT_SIZE}-asset cohort, "
-                f"received {len(requested)} ticker(s); SPY is the benchmark and is not a "
-                "ranking candidate"
-            ),
-            requested,
-        )
+    requested = _require_approved_cohort(tickers)
 
     series = _build_series(prices, requested)
     rows: list[dict[str, object]] = []
@@ -634,6 +673,48 @@ def predictor_matrix(features: pd.DataFrame) -> pd.DataFrame:
     return features[[*FEATURES_KEY, *FEATURE_NAMES]].copy()
 
 
+def _instants(values: pd.Series) -> np.ndarray:
+    """Return a timestamp column as comparable values, tz-aware ones as UTC instants.
+
+    A tz-aware column is converted to UTC first, so two spellings of the same instant
+    in different offsets compare equal; a tz-naive session label is compared as the
+    exchange-local calendar label it is.
+    """
+    converted = pd.to_datetime(values)
+    if isinstance(converted.dtype, pd.DatetimeTZDtype):
+        converted = converted.dt.tz_convert("UTC").dt.tz_localize(None)
+    return converted.to_numpy(dtype="datetime64[ns]")
+
+
+def _require_agreeing_timestamps(features: pd.DataFrame, labels: pd.DataFrame) -> None:
+    """Require features and labels to carry the same decision timestamps per key.
+
+    Called with the keys already proven unique and identical in both tables, so the
+    labels can be aligned to the features by key alone.
+    """
+    left = features.set_index(list(FEATURES_KEY))
+    right = labels.set_index(list(LABELS_KEY)).reindex(left.index)
+
+    conflicts: list[str] = []
+    for column in SHARED_TIMESTAMP_COLUMNS:
+        differing = _instants(left[column]) != _instants(right[column])
+        conflicts.extend(
+            f"{ticker}|{pd.Timestamp(month).strftime('%Y-%m')}|{column}"
+            for ticker, month in left.index[differing]
+        )
+    if conflicts:
+        _raise(
+            "observations",
+            "timestamp_conflict",
+            (
+                "features and labels disagree on a shared decision timestamp, so they "
+                "do not describe the same execution; the labels' copy is never dropped "
+                "over a disagreement"
+            ),
+            tuple(sorted(conflicts)),
+        )
+
+
 def join_observations(features: pd.DataFrame, labels: pd.DataFrame) -> pd.DataFrame:
     """Build the joined ``observations`` audit view the data dictionary describes.
 
@@ -641,11 +722,23 @@ def join_observations(features: pd.DataFrame, labels: pd.DataFrame) -> pd.DataFr
     input: use :func:`predictor_matrix` for that. Joining is an inner join on
     ``(ticker, entry_month)``, and a mismatch in either direction is reported rather
     than silently dropped.
+
+    The labels' copies of the shared decision timestamps are dropped in favour of the
+    features' copies, so they are first checked to agree for every key: a conflicting
+    ``entry_session`` or ``execution_at`` means the two tables describe different
+    executions, and silently keeping one of them would hide that.
     """
     for frame, table, key in ((features, "features", FEATURES_KEY), (labels, "labels", LABELS_KEY)):
-        missing = tuple(name for name in key if name not in frame.columns)
+        missing = tuple(
+            name for name in (*key, *SHARED_TIMESTAMP_COLUMNS) if name not in frame.columns
+        )
         if missing:
-            _raise(table, "required_columns", f"the {table} table lacks key columns", missing)
+            _raise(
+                table,
+                "required_columns",
+                f"the {table} table lacks key or decision-timestamp columns",
+                missing,
+            )
         if frame.duplicated(subset=list(key)).any():
             _raise(table, "duplicate_key", f"key {key} is duplicated in the {table} table")
 
@@ -666,8 +759,10 @@ def join_observations(features: pd.DataFrame, labels: pd.DataFrame) -> pd.DataFr
             ),
         )
 
+    _require_agreeing_timestamps(features, labels)
+
     joined = features.merge(
-        labels.drop(columns=["entry_session", "execution_at"]),
+        labels.drop(columns=list(SHARED_TIMESTAMP_COLUMNS)),
         on=list(FEATURES_KEY),
         how="inner",
         validate="one_to_one",
