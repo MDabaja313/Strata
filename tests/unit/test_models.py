@@ -1088,7 +1088,7 @@ def test_the_reserved_holdout_is_refused_by_default(panel):
     """An ordinary development call cannot open January 2018 to December 2025."""
     feature_table, label_table = panel
     for month in ("2018-01", "2020-06", "2025-12"):
-        with pytest.raises(DataContractError, match="reserved_holdout_month"):
+        with pytest.raises(DataContractError, match="post_development_month"):
             models.run_candidate(
                 feature_table,
                 label_table,
@@ -1187,7 +1187,7 @@ def test_fit_month_refuses_a_reserved_prediction_month(reserved_panel):
     feature_table, label_table = reserved_panel
     # The panel genuinely holds that cohort, so only the guard stops the fit.
     assert pd.Timestamp("2018-01-01") in set(feature_table["entry_month"])
-    with pytest.raises(DataContractError, match="reserved_holdout_month"):
+    with pytest.raises(DataContractError, match="post_development_month"):
         models.fit_month(
             feature_table,
             label_table,
@@ -1197,7 +1197,7 @@ def test_fit_month_refuses_a_reserved_prediction_month(reserved_panel):
         )
     # And every month of the reserved window, not merely its first.
     for month in ("2018-01", "2021-07", "2025-12"):
-        with pytest.raises(DataContractError, match="reserved_holdout_month"):
+        with pytest.raises(DataContractError, match="post_development_month"):
             models.fit_month(
                 feature_table,
                 label_table,
@@ -1228,7 +1228,7 @@ def test_a_development_month_either_side_of_the_seam_still_fits(reserved_panel):
 def test_run_candidate_rejects_reserved_months_before_fitting(reserved_panel):
     """It raises rather than absorbing the month into its failure record."""
     feature_table, label_table = reserved_panel
-    with pytest.raises(DataContractError, match="reserved_holdout_month"):
+    with pytest.raises(DataContractError, match="post_development_month"):
         models.run_candidate(
             feature_table,
             label_table,
@@ -1238,7 +1238,7 @@ def test_run_candidate_rejects_reserved_months_before_fitting(reserved_panel):
         )
     # Mixed schedules are refused whole: no development month is quietly predicted
     # alongside a reserved one.
-    with pytest.raises(DataContractError, match="reserved_holdout_month"):
+    with pytest.raises(DataContractError, match="post_development_month"):
         models.run_candidate(
             feature_table,
             label_table,
@@ -1286,38 +1286,43 @@ def test_public_scoring_cannot_evaluate_a_reserved_cohort(reserved_panel):
         trace=legitimate.trace,
         fits=(),
     )
-    with pytest.raises(DataContractError, match="reserved_holdout_month"):
+    with pytest.raises(DataContractError, match="post_development_month"):
         models.score_candidate(forged, label_table)
-    with pytest.raises(DataContractError, match="reserved_holdout_month"):
+    with pytest.raises(DataContractError, match="post_development_month"):
         models.validate_predictions(smuggled)
     # The legitimate run still scores.
     assert len(models.score_candidate(legitimate, label_table)) == 1
 
 
-def test_select_alpha_rejects_a_reserved_required_month():
-    tables = [ic_table(alpha, {"2018-01": 0.2}) for alpha in models.ALPHA_GRID]
-    with pytest.raises(DataContractError, match="reserved_holdout_month"):
-        models.select_alpha(tables, required_months=("2018-01",))
-    with pytest.raises(DataContractError, match="reserved_holdout_month"):
-        models.select_alpha(tables, required_months=("2010-01", "2025-12"))
+@pytest.mark.parametrize("schedule", [("2018-01",), ("2010-01", "2025-12"), ("2026-01",)])
+def test_select_alpha_rejects_a_protected_required_month(schedule):
+    """The selection schedule is held to the development boundary too."""
+    tables = [ic_table(alpha, {"2010-01": 0.2}) for alpha in models.ALPHA_GRID]
+    with pytest.raises(DataContractError, match="post_development_month"):
+        models.select_alpha(tables, required_months=schedule)
 
 
-def test_reserved_months_cannot_enter_ic_or_failure_evidence():
-    """Neither a submitted IC table nor a submitted failure may name a reserved month."""
-    reserved = ic_table(1.0, {"2018-06": 0.2})
-    with pytest.raises(DataContractError, match="reserved_holdout_month"):
+@pytest.mark.parametrize("month", ["2018-06", "2025-12", "2026-01", "2030-07"])
+def test_protected_months_cannot_enter_ic_or_failure_evidence(month):
+    """Neither a submitted IC table nor a submitted failure may name a protected month."""
+    record = raw_ic_frame(1.0, ic=0.2, month=month)
+    # Construction refuses it, so such a table cannot be built in the first place.
+    with pytest.raises(DataContractError, match="post_development_month"):
+        models.typed_ic_table(record.to_dict("records"))
+    # And the validation path refuses a raw frame that states one directly.
+    with pytest.raises(DataContractError, match="post_development_month"):
         models.select_alpha(
-            [reserved, ic_table(10.0, {"2010-01": 0.2}), ic_table(100.0, {"2010-01": 0.2})],
+            [record, ic_table(10.0, {"2010-01": 0.2}), ic_table(100.0, {"2010-01": 0.2})],
             required_months=ONE_MONTH,
         )
-    with pytest.raises(DataContractError, match="reserved_holdout_month"):
-        models.mean_ic(reserved)
+    with pytest.raises(DataContractError, match="post_development_month"):
+        models.mean_ic(record)
 
-    reserved_failure = models.typed_failures(
+    failure = pd.DataFrame(
         [
             {
                 "model_id": "ridge_alpha_100",
-                "entry_month": pd.Timestamp("2019-03-01"),
+                "entry_month": pd.Timestamp(f"{month}-01"),
                 "stage": models.STAGE_FIT,
                 "alpha": 100.0,
                 "experiment_id": EXPERIMENT,
@@ -1326,11 +1331,13 @@ def test_reserved_months_cannot_enter_ic_or_failure_evidence():
             }
         ]
     )
-    with pytest.raises(DataContractError, match="reserved_holdout_month"):
+    with pytest.raises(DataContractError, match="post_development_month"):
+        models.typed_failures(failure.to_dict("records"))
+    with pytest.raises(DataContractError, match="post_development_month"):
         models.select_alpha(
             [ic_table(alpha, {"2010-01": 0.2}) for alpha in models.ALPHA_GRID],
             required_months=ONE_MONTH,
-            failures=reserved_failure,
+            failures=failure,
         )
 
 
@@ -1775,3 +1782,322 @@ def test_a_failure_recorded_against_the_wrong_candidate_is_refused():
             required_months=ONE_MONTH,
             failures=mislabelled,
         )
+
+
+# =========================================================================
+# G. Codex review corrections (STR-009 round two)
+# =========================================================================
+
+PROTECTED_MONTHS: tuple[str, ...] = ("2025-10", "2025-11", "2025-12", "2026-01")
+SEAM_MONTHS: tuple[str, ...] = ("2017-10", "2017-11", "2017-12", "2018-01")
+
+
+@pytest.fixture(scope="module")
+def late_calendar() -> pd.DataFrame:
+    """A pinned calendar reaching past the protected period into 2026."""
+    return data.build_session_calendar("2017-08-01", "2026-06-30")
+
+
+@pytest.fixture
+def protected_panel(late_calendar) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """A synthetic panel whose history is protected and whose last month is 2026-01.
+
+    Entirely generated: these are real calendar months, but every feature and label is
+    synthetic, so no protected outcome exists here to be read even had the guard been
+    missing. The panel is built only so the guard can be shown to refuse a month whose
+    *training window* would reach into the protected period.
+    """
+    return model_panel(
+        late_calendar, feature_months=PROTECTED_MONTHS, label_months=PROTECTED_MONTHS
+    )
+
+
+@pytest.fixture
+def seam_panel(late_calendar) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """A synthetic panel straddling the December 2017 boundary."""
+    return model_panel(late_calendar, feature_months=SEAM_MONTHS, label_months=SEAM_MONTHS)
+
+
+# --- P1: the development boundary, not merely the named holdout -----------
+
+
+def test_the_development_boundary_is_december_2017():
+    """December 2017 is permitted; every later month is not."""
+    assert models.DEVELOPMENT_LAST_PREDICTION_MONTH == pd.Timestamp("2017-12-01")
+    assert models.DEVELOPMENT_LAST_PREDICTION_MONTH == splits.DEVELOPMENT_LAST_ENTRY_MONTH
+    permitted = ("2000-01", "2009-12", "2010-01", "2017-11", "2017-12")
+    refused = ("2018-01", "2018-02", "2025-11", "2025-12", "2026-01", "2026-02", "2031-06")
+    for month in permitted:
+        assert models.is_post_development_month(month) is False, month
+    for month in refused:
+        assert models.is_post_development_month(month) is True, month
+    # The named holdout is a subset of what is refused, which is the whole point:
+    # January 2026 is outside the holdout and still refused.
+    assert models.is_reserved_month("2026-01") is False
+    assert models.is_post_development_month("2026-01") is True
+    assert models.is_reserved_month("2018-01") is True
+    assert models.is_reserved_month("2025-12") is True
+
+
+def test_fit_month_refuses_january_2026_before_touching_protected_labels(protected_panel):
+    """The finding: this returned a model trained on 18 protected 2025 observations."""
+    feature_table, label_table = protected_panel
+    # The panel really does hold an eligible protected history, so only the guard stops
+    # the fit: October and November 2025 would be admitted by the eligibility rule.
+    trace = splits.eligibility_trace(feature_table, label_table, prediction_month="2026-01")
+    eligible = set(trace.loc[trace["eligible"], "month_id"])
+    assert eligible == {"2025-10", "2025-11"}
+
+    with pytest.raises(DataContractError, match="post_development_month") as caught:
+        models.fit_month(
+            feature_table,
+            label_table,
+            prediction_month="2026-01",
+            alpha=1,
+            experiment_id=EXPERIMENT,
+        )
+    message = str(caught.value)
+    assert "2026-01" in message
+    assert "2017-12" in message  # the boundary is named
+    assert "protected-period labels" in message
+
+
+@pytest.mark.parametrize("month", ["2026-01", "2026-06", "2030-01"])
+def test_fit_month_refuses_every_month_past_the_boundary(month, protected_panel):
+    feature_table, label_table = protected_panel
+    with pytest.raises(DataContractError, match="post_development_month"):
+        models.fit_month(
+            feature_table,
+            label_table,
+            prediction_month=month,
+            alpha=10,
+            experiment_id=EXPERIMENT,
+        )
+
+
+def test_run_candidate_refuses_january_2026(protected_panel):
+    feature_table, label_table = protected_panel
+    with pytest.raises(DataContractError, match="post_development_month"):
+        models.run_candidate(
+            feature_table,
+            label_table,
+            prediction_months=("2026-01",),
+            alpha=1,
+            experiment_id=EXPERIMENT,
+        )
+
+
+@pytest.mark.parametrize("later", ["2018-01", "2026-01"])
+def test_a_mixed_schedule_fails_before_any_fitting_occurs(later, seam_panel):
+    """December 2017 is not quietly predicted alongside a protected month."""
+    feature_table, label_table = seam_panel
+    with pytest.raises(DataContractError, match="post_development_month"):
+        models.run_candidate(
+            feature_table,
+            label_table,
+            prediction_months=("2017-12", later),
+            alpha=1,
+            experiment_id=EXPERIMENT,
+        )
+    # Nothing was produced: the refusal is a raise, not a CandidateRun with a failure
+    # row, so no fit ran and no protected label was consumed.
+    legitimate = models.run_candidate(
+        feature_table,
+        label_table,
+        prediction_months=("2017-12",),
+        alpha=1,
+        experiment_id=EXPERIMENT,
+    )
+    assert legitimate.complete is True
+    assert len(legitimate.predictions) == len(UNIVERSE)
+
+
+def test_december_2017_still_fits_normally(seam_panel):
+    """The boundary month itself is development and behaves exactly as before."""
+    feature_table, label_table = seam_panel
+    fit = models.fit_month(
+        feature_table,
+        label_table,
+        prediction_month="2017-12",
+        alpha=10,
+        experiment_id=EXPERIMENT,
+    )
+    assert fit.prediction_month == pd.Timestamp("2017-12-01")
+    assert len(fit.predictions) == len(UNIVERSE)
+    assert fit.training_months == (pd.Timestamp("2017-10-01"),)
+    assert fit.training_observations == len(UNIVERSE)
+    # And the ordinary 2009/2010 fixture path is untouched.
+    assert models.is_post_development_month("2010-01") is False
+
+
+def test_scoring_manually_constructed_later_period_records_is_refused(seam_panel):
+    """A hand-assembled run carrying 2026 predictions cannot be scored."""
+    feature_table, label_table = seam_panel
+    legitimate = models.run_candidate(
+        feature_table,
+        label_table,
+        prediction_months=("2017-12",),
+        alpha=1,
+        experiment_id=EXPERIMENT,
+    )
+    for month in ("2018-01", "2026-01"):
+        smuggled = legitimate.predictions.copy()
+        smuggled["entry_month"] = pd.Timestamp(f"{month}-01")
+        forged = models.CandidateRun(
+            model_id=legitimate.model_id,
+            alpha=legitimate.alpha,
+            experiment_id=EXPERIMENT,
+            requested_months=(pd.Timestamp(f"{month}-01"),),
+            predictions=smuggled,
+            failures=legitimate.failures,
+            trace=legitimate.trace,
+            fits=(),
+        )
+        with pytest.raises(DataContractError, match="post_development_month"):
+            models.score_candidate(forged, label_table)
+        with pytest.raises(DataContractError, match="post_development_month"):
+            models.validate_predictions(smuggled)
+        with pytest.raises(DataContractError, match="post_development_month"):
+            models.typed_predictions(smuggled.to_dict("records"))
+    # The legitimate run still scores.
+    assert len(models.score_candidate(legitimate, label_table)) == 1
+
+
+def test_the_boundary_has_no_override():
+    """No keyword on any public fitting or selection entry point relaxes it."""
+    for function in (
+        models.fit_month,
+        models.run_candidate,
+        models.select_alpha,
+        models.score_candidate,
+        models.validate_predictions,
+        models.mean_ic,
+    ):
+        parameters = inspect.signature(function).parameters
+        for name in parameters:
+            assert "allow" not in name, (function.__name__, name)
+            assert "reserved" not in name, (function.__name__, name)
+            assert "final" not in name, (function.__name__, name)
+            assert "holdout" not in name, (function.__name__, name)
+
+
+# --- P2: observation counts are read, never rounded ----------------------
+
+
+def test_a_fractional_observation_count_cannot_pass_as_a_whole_cohort():
+    """The finding: 9.75 truncated to 9 and alpha 100 was selected as complete."""
+    # The premise, stated independently of the engine.
+    assert int(np.array([9.75]).astype("int64")[0]) == 9
+
+    with pytest.raises(DataContractError, match="invalid_count") as caught:
+        models.typed_ic_table(raw_ic_frame(100.0, ic=0.9, observations=9.75).to_dict("records"))
+    assert "9.75" in str(caught.value)
+
+    # And through the exact original reproduction.
+    with pytest.raises(DataContractError, match="invalid_count"):
+        models.select_alpha(
+            [
+                raw_ic_frame(1.0, ic=0.0, observations=9),
+                raw_ic_frame(10.0, ic=0.0, observations=9),
+                raw_ic_frame(100.0, ic=0.9, observations=9.75),
+            ],
+            required_months=ONE_MONTH,
+        )
+
+
+@pytest.mark.parametrize(
+    ("label", "count"),
+    [
+        ("fractional", 9.75),
+        ("fractional_small", 0.5),
+        ("negative", -1),
+        ("negative_float", -9.0),
+        ("nan", float("nan")),
+        ("positive_infinity", float("inf")),
+        ("negative_infinity", float("-inf")),
+        ("true", True),
+        ("false", False),
+        ("none", None),
+        ("pandas_na", pd.NA),
+        ("invalid_string", "nine"),
+        ("numeric_string", "9"),
+        ("unrepresentable", 1e300),
+    ],
+)
+def test_an_invalid_observation_count_is_refused(label, count):
+    """Both the construction path and the validation path refuse it."""
+    record = raw_ic_frame(100.0, ic=0.9, observations=count)
+    with pytest.raises(DataContractError, match="invalid_count"):
+        models.typed_ic_table(record.to_dict("records"))
+    with pytest.raises(DataContractError, match="invalid_count"):
+        models.select_alpha(
+            [
+                ic_table(1.0, {"2010-01": 0.1}),
+                ic_table(10.0, {"2010-01": 0.1}),
+                record,
+            ],
+            required_months=ONE_MONTH,
+        )
+
+
+@pytest.mark.parametrize("count", [9, 9.0, np.int64(9), np.float64(9.0)])
+def test_a_valid_integral_observation_count_keeps_its_value(count):
+    """9 and an exact 9.0 are the same count, and both survive unchanged."""
+    table = models.typed_ic_table(
+        raw_ic_frame(100.0, ic=0.4, observations=count).to_dict("records")
+    )
+    assert table["observations"].dtype == np.dtype("int64")
+    assert int(table["observations"].item()) == 9
+
+
+def test_eight_observations_are_valid_evidence_but_an_incomplete_cohort():
+    """A count of eight is a real integer; it is the cohort rule that rejects it."""
+    short = models.typed_ic_table(raw_ic_frame(100.0, ic=0.9, observations=8).to_dict("records"))
+    assert int(short["observations"].item()) == 8  # construction accepts it
+
+    selection = models.select_alpha(
+        [
+            ic_table(1.0, {"2010-01": 0.0}),
+            ic_table(10.0, {"2010-01": 0.0}),
+            short,
+        ],
+        required_months=ONE_MONTH,
+    )
+    assert selection.selected is False
+    assert selection.alpha is None
+    assert selection.withheld_reasons == (models.WITHHELD_INCOMPLETE_COHORT + "|alpha=100",)
+    row = selection.candidates.loc[selection.candidates["alpha"] == 100.0].iloc[0]
+    assert bool(row["complete"]) is False
+    assert float(row["mean_ic"]) == pytest.approx(0.9)  # the evidence is preserved
+    assert_summary_matches_reasons(selection)
+
+
+def test_the_nine_observation_requirement_still_binds():
+    """With every count a valid nine, the selection proceeds as before."""
+    selection = models.select_alpha(
+        [ic_table(alpha, {"2010-01": 0.2}, observations=9) for alpha in models.ALPHA_GRID],
+        required_months=ONE_MONTH,
+    )
+    assert selection.selected is True
+    assert selection.alpha == 100.0
+    assert (selection.candidates["complete"]).all()
+    assert models.COHORT_SIZE == 9
+
+
+def test_prediction_counts_are_held_to_the_same_rule(panel):
+    """`training_months` and `training_observations` cannot be fractional either."""
+    feature_table, label_table = panel
+    fit = models.fit_month(
+        feature_table,
+        label_table,
+        prediction_month=JANUARY,
+        alpha=10,
+        experiment_id=EXPERIMENT,
+    )
+    rows = fit.predictions.to_dict("records")
+    assert models.typed_predictions(rows)["training_observations"].unique().tolist() == [18]
+    for column in ("training_months", "training_observations"):
+        tampered = [dict(row) for row in rows]
+        tampered[0][column] = 2.5
+        with pytest.raises(DataContractError, match="invalid_count"):
+            models.typed_predictions(tampered)

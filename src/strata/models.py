@@ -36,10 +36,13 @@ not given them. When coverage is incomplete or any candidate-month failed, selec
 
 Nothing here runs the real development experiment: that needs STR-011's complete
 experiment register and accepted STR-004 inputs. The reserved January 2018-December 2025
-holdout is unreachable through this module at all: :func:`refuse_reserved_months` is the
-single guard behind every public entry point that fits, predicts, scores or selects, and
-there is no override. An authorized final run is implemented under STR-013's freeze and
-STR-014's explicit mode, through that ticket's own guarded entry point.
+holdout is unreachable through this module, and so is every month after it: the boundary
+is the *development period's* end, December 2017, because a later prediction month's
+expanding training window would still admit protected labels.
+:func:`refuse_post_development_months` is the single guard behind every public entry
+point that fits, predicts, scores, selects or builds a table here, and there is no
+override. An authorized final run is implemented under STR-013's freeze and STR-014's
+explicit mode, through that ticket's own guarded entry point.
 """
 
 from __future__ import annotations
@@ -76,6 +79,12 @@ COHORT_SIZE = features.COHORT_SIZE
 
 # Ridge is fitted with an intercept, as the protocol specifies.
 FIT_INTERCEPT = True
+
+# STR-009's development boundary: the latest entry month it may predict, score, or
+# compare. It is the *development period's* end, not the named holdout's start, because
+# a prediction month after the holdout still trains on an expanding history that
+# reaches into the protected period. See :func:`is_post_development_month`.
+DEVELOPMENT_LAST_PREDICTION_MONTH = splits.DEVELOPMENT_LAST_ENTRY_MONTH
 
 # Two candidates whose mean monthly ICs differ by no more than this are a tie, and the
 # larger alpha wins. The protocol's value; applied to unrounded means.
@@ -182,38 +191,75 @@ def _month_id(month: object) -> str:
 
 
 def is_reserved_month(entry_month: object) -> bool:
-    """Whether an entry month lies in the reserved final holdout."""
+    """Whether an entry month lies in the *named* reserved final holdout."""
     month = features.month_label(entry_month)
     return splits.FINAL_HOLDOUT_FIRST_ENTRY_MONTH <= month <= splits.FINAL_HOLDOUT_LAST_ENTRY_MONTH
 
 
-def refuse_reserved_months(months: Sequence[object], *, table: str, context: str) -> None:
-    """Refuse any month inside the reserved final holdout, naming it.
+def is_post_development_month(entry_month: object) -> bool:
+    """Whether an entry month lies after STR-009's development boundary.
+
+    The boundary is :data:`DEVELOPMENT_LAST_PREDICTION_MONTH`, December 2017. Refusing
+    only the *named* holdout is not enough: a prediction month after it -- January 2026,
+    say -- lies outside that window, yet its expanding training history reaches back
+    into the protected period and would fit on those labels. The boundary is therefore
+    the end of the development period, not the end of the holdout.
+
+    There is no lower bound. A pre-2010 prediction month is legitimate for exercising
+    chronological training behaviour on synthetic fixtures, and it reads no protected
+    outcome.
+    """
+    return features.month_label(entry_month) > DEVELOPMENT_LAST_PREDICTION_MONTH
+
+
+def refuse_post_development_months(months: Sequence[object], *, table: str, context: str) -> None:
+    """Refuse any month after the development boundary, naming what it is.
 
     This is the single guard behind every public entry point that fits, predicts,
-    scores, or selects. There is deliberately **no** override: no flag, no environment
-    variable, no keyword. STR-009's public API has no route into the reserved window at
-    all, so neither a development call nor a mistaken one can open it.
+    scores, selects, or builds one of this module's tables. There is deliberately **no**
+    override: no flag, no environment variable, no keyword. STR-009's public API has no
+    route past December 2017 at all, so neither a development call nor a mistaken one
+    can fit on, score, or compare a protected-period outcome.
+
+    The diagnostic distinguishes the two cases, because they are different facts: a
+    month inside the named January 2018-December 2025 holdout, and a month beyond it
+    whose *training window* would still admit protected labels.
 
     This is not the final-evaluation gate and does not stand in for it. An authorized
     final run is implemented under STR-013's freeze manifest and STR-014's explicit
-    mode and owner authorization; it will reach the reserved window through that
+    mode and owner authorization; it will reach the protected period through that
     ticket's own guarded entry point, not by relaxing this one.
     """
-    reserved = sorted({_month_id(month) for month in months if is_reserved_month(month)})
+    offenders = sorted({_month_id(month) for month in months if is_post_development_month(month)})
+    if not offenders:
+        return
+    reserved = [offender for offender in offenders if is_reserved_month(f"{offender}-01")]
+    beyond = [offender for offender in offenders if offender not in set(reserved)]
+    parts: list[str] = []
     if reserved:
-        _raise(
-            table,
-            "reserved_holdout_month",
-            (
-                f"{context} names a month inside the reserved "
-                f"{_month_id(splits.FINAL_HOLDOUT_FIRST_ENTRY_MONTH)} to "
-                f"{_month_id(splits.FINAL_HOLDOUT_LAST_ENTRY_MONTH)} holdout. STR-009 has no "
-                "route into it: an authorized final evaluation is implemented under "
-                "STR-013's freeze and STR-014's explicit mode, never by an override here"
-            ),
-            tuple(reserved[:8]),
+        parts.append(
+            "inside the reserved "
+            f"{_month_id(splits.FINAL_HOLDOUT_FIRST_ENTRY_MONTH)} to "
+            f"{_month_id(splits.FINAL_HOLDOUT_LAST_ENTRY_MONTH)} holdout"
         )
+    if beyond:
+        parts.append(
+            "beyond that holdout, where an expanding training window would still admit "
+            "protected-period labels"
+        )
+    _raise(
+        table,
+        "post_development_month",
+        (
+            f"{context} names a month after STR-009's development boundary of "
+            f"{_month_id(DEVELOPMENT_LAST_PREDICTION_MONTH)}: "
+            + "; and ".join(parts)
+            + ". STR-009 has no route past that boundary: an authorized final evaluation "
+            "is implemented under STR-013's freeze and STR-014's explicit mode, never by "
+            "an override here"
+        ),
+        tuple(offenders[:8]),
+    )
 
 
 def model_id(alpha: object) -> str:
@@ -493,7 +539,8 @@ def fit_month(
     own label is excluded from training by STR-006 whether or not it has resolved.
 
     This is the shared boundary every public fitting path goes through, so it is also
-    where a reserved-holdout month is refused: see :func:`refuse_reserved_months`.
+    where a month past the development boundary is refused, before any training history
+    is read: see :func:`refuse_post_development_months`.
 
     Returns a :class:`MonthlyFit` whose ``predictions`` hold exactly nine finite scores.
     Raises :class:`DataContractError` for a reserved prediction month, an alpha outside
@@ -505,7 +552,7 @@ def fit_month(
     identifier = model_id(value)
     experiment = _check_experiment_id(experiment_id)
     month = features.month_label(prediction_month)
-    refuse_reserved_months((month,), table="predictions", context="the prediction month")
+    refuse_post_development_months((month,), table="predictions", context="the prediction month")
 
     split = splits.training_split(features_table, labels_table, prediction_month=month)
     x, y, keys = aligned_training_matrix(split.training_predictors(), split.training_targets())
@@ -593,7 +640,7 @@ def validate_predictions(predictions: pd.DataFrame) -> pd.DataFrame:
         _raise("predictions", "required_columns", "the predictions table lacks columns", missing)
     if predictions.empty:
         return predictions
-    refuse_reserved_months(
+    refuse_post_development_months(
         predictions["entry_month"], table="predictions", context="the predictions table"
     )
 
@@ -749,9 +796,9 @@ def run_candidate(
     produces no prediction, and the pass continues, so one bad month cannot hide the
     rest and cannot quietly disappear either.
 
-    A reserved-holdout month is refused **before** any fitting begins, so it raises
-    rather than being absorbed into the per-month failure record. There is no override:
-    see :func:`refuse_reserved_months`.
+    A month past the development boundary is refused **before** any fitting begins, so
+    it raises rather than being absorbed into the per-month failure record. There is no
+    override: see :func:`refuse_post_development_months`.
 
     Only invalid-input errors are captured -- :class:`DataContractError` is itself a
     ``ValueError``, and so is what scikit-learn raises for an unusable design matrix.
@@ -762,7 +809,7 @@ def run_candidate(
     identifier = model_id(value)
     experiment = _check_experiment_id(experiment_id)
     months = _requested_months(prediction_months)
-    refuse_reserved_months(months, table="predictions", context="the prediction schedule")
+    refuse_post_development_months(months, table="predictions", context="the prediction schedule")
 
     prediction_rows: list[pd.DataFrame] = []
     failure_rows: list[dict[str, object]] = []
@@ -959,7 +1006,7 @@ def score_candidate(run: CandidateRun, labels_table: pd.DataFrame) -> pd.DataFra
         _raise("observations", "required_columns", "the labels table lacks columns", missing)
     if run.predictions.empty:
         return typed_ic_table(())
-    refuse_reserved_months(
+    refuse_post_development_months(
         run.predictions["entry_month"], table="predictions", context="the scored predictions"
     )
 
@@ -1290,8 +1337,69 @@ def _required_months(required_months: Sequence[object]) -> tuple[pd.Timestamp, .
             "a required month appears twice",
             tuple(repeated),
         )
-    refuse_reserved_months(months, table="metrics", context="the selection schedule")
+    refuse_post_development_months(months, table="metrics", context="the selection schedule")
     return tuple(sorted(months))
+
+
+# The largest count an int64 column can hold. A value above it, or a float that only
+# looks integral at this magnitude, cannot survive the conversion.
+_MAX_COUNT = 2**63 - 1
+
+
+def _as_count(value: object) -> int | None:
+    """Return a value as an exact nonnegative integer count, or ``None`` if it is not.
+
+    A count is read, never rounded. ``astype("int64")`` truncates: it turns ``9.75``
+    into ``9``, which would let a fractional observation count pass as a whole nine-ETF
+    cohort, and it turns ``True`` into ``1``. Both are refused here instead, while the
+    original value is still visible.
+
+    Accepted: a Python or NumPy integer, and a float that is finite, nonnegative and
+    exactly integral -- ``9`` and ``9.0`` alike. Refused: a boolean, which is a flag
+    rather than a count; a fractional, nonfinite or negative number; a string or a
+    missing value; and any magnitude an ``int64`` column could not hold.
+    """
+    if isinstance(value, bool | np.bool_):
+        return None
+    if isinstance(value, int | np.integer):
+        number = int(value)
+    elif isinstance(value, float | np.floating):
+        number = float(value)
+        if not math.isfinite(number) or number != math.floor(number):
+            return None
+        number = int(number)
+    else:
+        return None
+    if number < 0 or number > _MAX_COUNT:
+        return None
+    return number
+
+
+def _check_counts(frame: pd.DataFrame, table: str, columns: Sequence[str]) -> None:
+    """Refuse any count that integer conversion would silently change."""
+    if frame.empty:
+        return
+    offenders: list[str] = []
+    for column in columns:
+        for row in frame.itertuples(index=False):
+            value = getattr(row, column)
+            if _as_count(value) is None:
+                offenders.append(
+                    f"{row.model_id}|{_month_id(row.entry_month)}|{column}"
+                    f"|{type(value).__name__}={value!r}"
+                )
+    if offenders:
+        _raise(
+            table,
+            "invalid_count",
+            (
+                "every count must be a finite, nonnegative, exactly integral number that "
+                "survives conversion to an integer; a fractional, negative, nonfinite, "
+                "boolean, missing or non-numeric value is refused rather than rounded or "
+                "truncated, because a count that changed on the way in is not evidence"
+            ),
+            tuple(offenders[:8]),
+        )
 
 
 def _check_ic_records(frame: pd.DataFrame) -> None:
@@ -1315,6 +1423,12 @@ def _check_ic_records(frame: pd.DataFrame) -> None:
     """
     if frame.empty:
         return
+
+    # The observation count first: it decides whether a month counts as a whole
+    # nine-ETF cohort, so a value that integer conversion would alter must never reach
+    # that comparison. A count of eight is perfectly valid evidence here -- it is an
+    # exact integer -- and is rejected later, by the cohort-coverage rule, not by this.
+    _check_counts(frame, "metrics", ("observations",))
 
     flags = list(frame["no_information"])
     invalid = [index for index, value in enumerate(flags) if not isinstance(value, bool | np.bool_)]
@@ -1407,7 +1521,6 @@ def _check_ic_table(table: pd.DataFrame) -> pd.DataFrame:
         _raise("metrics", "required_columns", "an IC table lacks columns", missing)
     if table.empty:
         return typed_ic_table(())
-    refuse_reserved_months(table["entry_month"], table="metrics", context="an IC table")
     return typed_ic_table(table.to_dict("records"))
 
 
@@ -1449,7 +1562,6 @@ def _check_failures(failures: pd.DataFrame) -> pd.DataFrame:
             ),
             tuple(mismatched[:8]),
         )
-    refuse_reserved_months(failures["entry_month"], table="predictions", context="a failures table")
     return typed_failures(failures.to_dict("records"))
 
 
@@ -1487,9 +1599,19 @@ def _typed(
 
 
 def typed_predictions(rows: Sequence[Mapping[str, object]]) -> pd.DataFrame:
-    """Build a typed ``predictions`` table from explicit rows."""
+    """Build a typed ``predictions`` table from explicit rows, validating them first.
+
+    The month boundary and the integer counts are checked before any dtype is applied,
+    so this construction path and the validators that read it cannot disagree.
+    """
+    records = list(rows)
+    raw = pd.DataFrame(records, columns=list(PREDICTIONS_COLUMNS))
+    refuse_post_development_months(
+        raw["entry_month"], table="predictions", context="a predictions table"
+    )
+    _check_counts(raw, "predictions", ("training_months", "training_observations"))
     return _typed(
-        rows,
+        records,
         PREDICTIONS_COLUMNS,
         identifiers=("model_id", "ticker", "experiment_id"),
         months=("entry_month",),
@@ -1512,7 +1634,9 @@ def typed_ic_table(rows: Sequence[Mapping[str, object]]) -> pd.DataFrame:
     value is still visible rather than coerced into a plausible-looking one.
     """
     records = list(rows)
-    _check_ic_records(pd.DataFrame(records, columns=list(IC_COLUMNS)))
+    raw = pd.DataFrame(records, columns=list(IC_COLUMNS))
+    refuse_post_development_months(raw["entry_month"], table="metrics", context="an IC table")
+    _check_ic_records(raw)
     return _typed(
         records,
         IC_COLUMNS,
@@ -1526,9 +1650,18 @@ def typed_ic_table(rows: Sequence[Mapping[str, object]]) -> pd.DataFrame:
 
 
 def typed_failures(rows: Sequence[Mapping[str, object]]) -> pd.DataFrame:
-    """Build a typed candidate-month failure table from explicit rows."""
+    """Build a typed candidate-month failure table from explicit rows.
+
+    A failure record is evidence that blocks a selection, so it is held to the same
+    month boundary as a prediction or an IC record.
+    """
+    records = list(rows)
+    raw = pd.DataFrame(records, columns=list(FAILURES_COLUMNS))
+    refuse_post_development_months(
+        raw["entry_month"], table="predictions", context="a failures table"
+    )
     return _typed(
-        rows,
+        records,
         FAILURES_COLUMNS,
         identifiers=("model_id", "stage", "experiment_id", "rule", "detail"),
         months=("entry_month",),
