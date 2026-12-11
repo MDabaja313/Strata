@@ -625,3 +625,120 @@ EARLY_CLOSE_CALENDAR_END = "2017-08-31"
 def early_close_calendar() -> pd.DataFrame:
     """A pinned calendar whose July 2017 entry session is an early close."""
     return data.build_session_calendar(EARLY_CLOSE_CALENDAR_START, EARLY_CLOSE_CALENDAR_END)
+
+
+# ---------------------------------------------------------------------------
+# STR-009 Ridge candidate builders
+# ---------------------------------------------------------------------------
+
+# The months the model fixtures span. October 2009 through January 2010 is the
+# protocol's own worked eligibility example: at the January 2010 cutoff, November 2009
+# is eligible and December 2009 is not. `eligibility_calendar` already covers them.
+# Labels cover every month by default: that is the vintage a later scoring pass sees,
+# and the eligibility rule -- not the absence of a label -- is what keeps the
+# prediction month's own outcome out of its fit.
+MODEL_FEATURE_MONTHS: tuple[str, ...] = ("2009-10", "2009-11", "2009-12", "2010-01")
+MODEL_LABEL_MONTHS: tuple[str, ...] = MODEL_FEATURE_MONTHS
+
+
+def ladder_feature(ticker_index: int, month_index: int, feature_index: int) -> float:
+    """A feature value that makes the fitted scaler statistics derivable by hand.
+
+    Each feature column walks 1, 2, 3, ... across the panel in (month, ticker) order,
+    offset by 100 per feature, so a window of k complete months holds exactly the
+    integers 1..9k in every column. Its mean and population standard deviation are then
+    the mean and standard deviation of 1..9k, which a test states as an exact fraction
+    instead of recomputing with the implementation's own arithmetic.
+    """
+    return 1.0 + ticker_index + 9 * month_index + 100 * feature_index
+
+
+def demeaned_label(ticker_index: int, month_index: int) -> float:
+    """A relative label that already sums to zero across the nine ETFs of a month.
+
+    The protocol's label is a realized return minus its month's cross-sectional mean,
+    so a faithful fixture sums to zero within each month; ``raw_return`` is then this
+    value plus a per-month constant, and that constant is exactly the mean.
+    """
+    return 0.01 * (ticker_index - 4)
+
+
+def model_panel(
+    calendar: pd.DataFrame,
+    *,
+    feature_months: Sequence[str] = MODEL_FEATURE_MONTHS,
+    label_months: Sequence[str] = MODEL_LABEL_MONTHS,
+    feature_fn: Callable[[int, int, int], float] = ladder_feature,
+    label_fn: Callable[[int, int], float] = demeaned_label,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Build STR-005-shaped feature and label tables from explicit value functions.
+
+    Every timestamp comes from :func:`strata.features.decision_timing`, so the tables
+    carry the pinned calendar's own cutoffs and the eligibility rule decides on real
+    boundaries. The *values* are stated by the caller: the defaults make the scaler
+    statistics and the label's cross-sectional mean exactly derivable by hand.
+
+    ``month_index`` passed to both functions is the position within ``feature_months``,
+    so a value depends on which month it belongs to and not on how many months the
+    caller happened to request.
+    """
+    positions = {month: index for index, month in enumerate(feature_months)}
+    feature_rows: list[dict[str, object]] = []
+    label_rows: list[dict[str, object]] = []
+    for month in sorted(set(feature_months) | set(label_months)):
+        timing = features.decision_timing(calendar, pd.Timestamp(f"{month}-01"))
+        index = positions.get(month, len(positions))
+        for ticker_index, ticker in enumerate(data.UNIVERSE):
+            if month in feature_months:
+                feature_rows.append(
+                    {
+                        "ticker": ticker,
+                        "entry_month": timing.entry_month,
+                        "signal_month": timing.signal_month,
+                        "signal_session": timing.signal_session,
+                        "feature_asof": timing.feature_asof,
+                        "entry_session": timing.entry_session,
+                        "execution_at": timing.execution_at,
+                        **{
+                            name: float(feature_fn(ticker_index, index, position))
+                            for position, name in enumerate(features.FEATURE_NAMES)
+                        },
+                    }
+                )
+            if month in label_months:
+                relative = float(label_fn(ticker_index, index))
+                label_rows.append(
+                    {
+                        "ticker": ticker,
+                        "entry_month": timing.entry_month,
+                        "entry_session": timing.entry_session,
+                        "execution_at": timing.execution_at,
+                        "exit_session": timing.exit_session,
+                        "label_end": timing.label_end,
+                        "label_available_at": timing.label_available_at,
+                        # raw = relative + the month's cross-sectional mean, which the
+                        # demeaned labels make exactly this constant.
+                        "raw_return": relative + 0.01 * (index + 1),
+                        "relative_label": relative,
+                    }
+                )
+
+    feature_frame = _observation_dtypes(
+        pd.DataFrame(feature_rows, columns=list(features.FEATURES_COLUMNS)),
+        ("entry_month", "signal_month", "signal_session", "entry_session"),
+        ("feature_asof", "execution_at"),
+        features.FEATURE_NAMES,
+    )
+    label_frame = _observation_dtypes(
+        pd.DataFrame(label_rows, columns=list(features.LABELS_COLUMNS)),
+        ("entry_month", "entry_session", "exit_session"),
+        ("execution_at", "label_end", "label_available_at"),
+        features.LABEL_VALUE_COLUMNS,
+    )
+    return feature_frame, label_frame
+
+
+@pytest.fixture
+def model_tables(eligibility_calendar) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """The default October 2009 - January 2010 Ridge fixture panel."""
+    return model_panel(eligibility_calendar)
