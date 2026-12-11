@@ -6,9 +6,11 @@ The MVP is an offline Python research pipeline for nine established US sector ET
 
 ## Status
 
-STR-000 received conditional design approval. STR-001 through STR-007 passed review and are merged into `main`. STR-008 is implemented on a dedicated feature branch under explicit owner authorization and awaits Codex's independent review and owner-approved merge.
+STR-000 received conditional design approval. STR-001 through STR-008 passed review and are merged into `main`. STR-009 is implemented on a dedicated feature branch under explicit owner authorization and awaits Codex's independent review and owner-approved merge.
 
-STR-005 added the six backward-looking features and the separate execution-aligned labels, STR-006 added chronological monthly groups and strict label eligibility, and STR-007 added the exact self-financing portfolio accounting engine. STR-008 adds the three baseline strategies -- momentum top-three, equal-weight nine, and SPY buy-and-hold -- as target tables and ledgers that run through that same engine. No learned model, no performance metric, and no backtest report is implemented, and no final holdout performance has been evaluated.
+STR-005 added the six backward-looking features and the separate execution-aligned labels, STR-006 added chronological monthly groups and strict label eligibility, STR-007 added the exact self-financing portfolio accounting engine, and STR-008 added the three baseline strategies that run through it. STR-009 adds the primary Ridge candidates, the monthly rank IC, and the fixed development alpha-selection rule.
+
+**No experiment has been run.** STR-009 implements and verifies the procedure on synthetic inputs only; an actual 2010-2017 development candidate experiment needs STR-011's complete experiment register and accepted STR-004 inputs, and is not authorized yet. No performance metric or backtest report is implemented, and no final holdout performance has been evaluated.
 
 ## Design and workflow
 
@@ -28,6 +30,7 @@ STR-005 added the six backward-looking features and the separate execution-align
 - [STR-006: chronological groups and label eligibility ticket](docs/tickets/STR-006.md)
 - [STR-007: exact self-financing portfolio engine ticket](docs/tickets/STR-007.md)
 - [STR-008: momentum and benchmark strategies ticket](docs/tickets/STR-008.md)
+- [STR-009: primary Ridge and fixed development selection ticket](docs/tickets/STR-009.md)
 
 [AGENTS.md](AGENTS.md) defines shared authority and engineering rules. [CLAUDE.md](CLAUDE.md) defines the application implementer's workflow. Codex owns architecture documentation and independent implementation review; Claude Code owns STR-002 onward application implementation. The owner approves scope, research decisions, and merges.
 
@@ -317,6 +320,117 @@ Both momentum entry points are exercised against the same cases, so their valida
 - A monthly SPY reporting boundary carries the `mark` event type in `daily_nav`, like any other non-trading session. Which sessions were reporting boundaries is recoverable from `interval_returns.entry_session`, not from a distinct event type; no new event type was introduced, because nothing happened to the portfolio there.
 - `aligned_interval_returns` checks that boundaries match. It cannot check that two runs used the same prices or the same initial cash beyond what the ledgers themselves record.
 - The reserved 2018-2025 holdout is not evaluated. One synthetic fixture uses calendar dates in that window to show that an independently started portfolio begins in cash; its prices are synthetic and no real holdout price, return, or outcome is read anywhere in the suite.
+
+## Primary Ridge candidates and alpha selection
+
+[src/strata/models.py](src/strata/models.py) implements the `models.py` module contract: a training-only pipeline, monthly predictions, and the protocol's fixed candidate settings. It acquires no data, sets no portfolio cost, computes no portfolio metric, and selects nothing using a holdout outcome.
+
+**No experiment has been run.** This is the procedure and its verification on synthetic inputs. A real development run needs STR-011's experiment register and accepted STR-004 inputs.
+
+### One pipeline, three candidates
+
+```python
+Pipeline([("scaler", StandardScaler()), ("ridge", Ridge(alpha=alpha, fit_intercept=True))])
+```
+
+`build_pipeline(alpha)` returns a **new, unfitted** pipeline each time, so no state survives from one month's refit into the next. `ALPHA_GRID` is `(1.0, 10.0, 100.0)` and nothing here searches, tunes or extends it: an alpha outside the grid is refused by name. `model_id(alpha)` gives each candidate one unambiguous identity — `ridge_alpha_1`, `ridge_alpha_10`, `ridge_alpha_100` — and a predictions or IC row whose `model_id` does not name its own `alpha` is refused.
+
+`PREDICTOR_COLUMNS` is STR-005's `FEATURE_NAMES`, taken rather than restated, so the six approved predictors and their order cannot drift from the feature definitions: `mom_12_skip1`, `mom_6_skip1`, `return_3m`, `return_1m`, `volatility_63`, `distance_high_252`. The response is `relative_label`. `raw_return` is never a fitting target, and a features table carrying any future-dependent column is refused by STR-005's own check rather than quietly trimmed.
+
+### Training-only preprocessing
+
+```python
+fit = models.fit_month(features, labels, prediction_month="2010-01", alpha=10, experiment_id=...)
+```
+
+The eligible history is STR-006's, from `splits.training_split`: every month whose label was available **strictly** before this month's feature cutoff, whose own cutoff was earlier, whose entry month is earlier, whose features are finite and whose nine-ETF cohort is complete. This module does not restate that rule — it calls it and records the trace it returns. Nothing is imputed and no fold is shuffled.
+
+The scaler is fitted on those observations alone, and the prediction cohort is *transformed* by it. `MonthlyFit` exposes `scaler_mean`, `scaler_scale`, `ridge_coefficients` and `ridge_intercept`, so a reviewer can read the preprocessing that produced a score rather than take it on trust.
+
+`aligned_training_matrix(predictors, targets)` pairs X and y by their validated `(entry_month, ticker)` keys, never by row order: a key in one table and not the other is an error, not a row to drop, and a duplicated key is refused. Shuffling either table changes nothing; reassigning a label to a different ticker is a different dataset and is seen as one.
+
+The prediction month's own label can never enter a fit. STR-006 excludes the prediction month from training and re-checks the admitted set, so the fit is **identical** whether or not that label has resolved — a property the tests assert directly, including with a deliberately poisoned prediction-month label.
+
+### Auditable prediction records
+
+`predictions` carries the data dictionary's fields: `model_id`, `ticker`, `entry_month`, `score`, `alpha`, `feature_asof`, `training_cutoff`, `latest_training_label_available_at`, `experiment_id`, plus `training_months` and `training_observations` as audit metadata. `feature_asof` and `training_cutoff` are the same instant here, and necessarily so: the refit happens at the prediction month's cutoff, and that instant is also what bounds the training set.
+
+`validate_predictions` checks key uniqueness, that each candidate-month publishes exactly nine finite scores one per approved ETF, that each `model_id` names its own alpha, and that the nine rows of one candidate-month agree on their shared metadata — it describes one refit, so nine rows disagreeing about their own training cutoff is an error.
+
+The `experiment_id` is an opaque label this module carries through. STR-011 registers experiments; STR-009 does not.
+
+### Monthly rank information coefficient
+
+`rank_ic(scores, labels)` returns `(ic, no_information)`. Both vectors become **average ranks**, so tied values share the mean of the ranks they span, and the Pearson correlation of those ranks is returned. Deviations are formed about each vector's own mean and summed with `math.fsum`, so perfectly increasing and perfectly reversed ranks give exactly `+1` and `-1`.
+
+If either rank vector is constant the correlation is undefined. The protocol's answer is `IC = 0` with the month **flagged**, and that month stays in the candidate's monthly table and in its arithmetic mean. It is not dropped: a candidate that silently dropped its uninformative months would look better than it is, which a test demonstrates numerically. Nonfinite scores or labels are rejected rather than ranked.
+
+`score_candidate(run, labels)` is the only place a realized label meets a prediction, and it happens after the predictions exist. Scores and labels align by `(ticker, entry_month)`; a month missing any of its nine labels is not scored, and nothing is imputed to make it scorable.
+
+**A count is read, never rounded.** `observations`, `training_months` and `training_observations` must each be a finite, nonnegative, exactly integral number that survives conversion to an integer. `astype("int64")` truncates — it turns `9.75` into `9`, which would let a fractional count pass as a whole nine-ETF cohort, and `True` into `1` — so a fractional, negative, nonfinite, boolean, missing or non-numeric value is refused while the original is still visible. `9` and an exact `9.0` are the same count and both keep their value. A count of **eight** is valid evidence and is accepted: it is an exact integer, and it is the cohort-coverage rule that then reports it incomplete, not the constructor.
+
+**An IC record is validated before any dtype is applied.** `typed_ic_table` applies the rules, so the public construction path and the validation path cannot disagree about what a legitimate record is. `no_information` must be a genuine boolean — a missing value, a number or a string is refused, not coerced, because `astype(bool)` would turn a missing value into `True` and hide the original. Every `ic` must be finite and lie in `[-1, 1]`, since a rank correlation outside that is fabricated or corrupted rather than a result. And when `no_information` is set, `ic` must be **exactly** zero: that pairing is the protocol's record of an undefined month, so a flagged non-zero IC is contradictory evidence and is refused rather than quietly rewritten to zero. A valid flagged zero is accepted and counts toward the mean.
+
+### Fixed alpha selection
+
+```python
+runs      = [models.run_candidate(f, l, prediction_months=months, alpha=a, experiment_id=e)
+             for a in models.ALPHA_GRID]
+tables    = [models.score_candidate(run, labels) for run in runs]
+selection = models.select_alpha(tables, required_months=months,
+                                failures=pd.concat([r.failures for r in runs]))
+```
+
+`select_alpha` reads monthly IC tables and nothing else. It is not given a fitted model, a portfolio return, a fee, a Sharpe ratio or any holdout quantity, so none of those can influence it — and a test pins its parameter list to make that structural rather than a promise.
+
+**The candidate grid is not configurable.** A selection is a comparison of all three approved candidates, so there is no argument for narrowing or substituting it: fewer than three withholds, and an alpha outside `ALPHA_GRID` is refused wherever it appears — in an IC table, in a failure record, or in a `model_id`. `required_months` stays configurable, because a synthetic fixture legitimately covers a few months rather than 96.
+
+The rule, on unrounded means:
+
+1. each candidate's arithmetic mean monthly IC over the required months, summed with `math.fsum` so the result is independent of month order;
+2. the greatest of those means;
+3. every candidate within `IC_TIE_TOLERANCE` (`1e-12`) of that **maximum** — each compared with the maximum itself, not pairwise with the others;
+4. the largest alpha among those kept.
+
+Selection is **withheld** unless all three candidates cover exactly the required months, without duplication, each month with a whole nine-ETF cohort, and no candidate-month failed. An incomplete candidate is never dropped to leave a winner. When it is withheld, `AlphaSelection.alpha` and `best_mean_ic` are `None`, `withheld_reasons` names each cause against its alpha — `missing_candidate`, `duplicate_candidate`, `incomplete_month_coverage`, `incomplete_cohort_coverage`, `failed_candidate_month` — and `candidates` is still returned with each mean that could be computed. A withheld decision leaves evidence, never nothing.
+
+The summary and the reasons come from **one** derivation per candidate, so they cannot contradict each other: `complete` is true only when that candidate's own evidence raises none of those causes, and `failed_months` counts recorded failures even when the candidate reported no IC table at all — a candidate that failed is not the same as one that was never run, and the summary shows both facts. A test asserts the equivalence directly: every alpha named in a reason reports `complete=False`, and every alpha not named reports `complete=True`.
+
+`development_schedule()` is the protocol's 96 consecutive months, January 2010 to December 2017. The four `splits.REPORTING_BLOCKS` partition them **for reporting only**: they are not training resets and not cross-validation folds, because each month refits on the whole eligible history before it, so a block boundary changes nothing about the expanding window.
+
+### Failures are recorded, never skipped
+
+`run_candidate` refits one candidate at each requested month. A month whose contracts fail is recorded in `failures` with its stage (`training_split` or `fit`), the precise contract rule, and the detail — and it publishes **no** prediction, because a manufactured score is worse than a recorded failure. The pass continues, so one bad month neither hides the rest nor quietly disappears. Only invalid-input errors are captured; anything else propagates, because an unexpected exception is a defect to fix rather than a research result to record.
+
+`CandidateRun.trace` stacks STR-006's eligibility record for every month attempted, a failed month included where one can still be built, so the expanding window stays auditable month by month.
+
+### Output schemas
+
+| Table | Key | What it records |
+|---|---|---|
+| `predictions` | model_id, ticker, entry_month | `score`, `alpha`, the cutoffs, the training extent, `experiment_id` |
+| monthly IC | model_id, entry_month | `ic`, `no_information`, `observations`, `alpha`, `experiment_id` |
+| failures | model_id, entry_month, stage | `rule`, `detail`, `alpha`, `experiment_id` |
+| candidate summary | model_id | months requested and scored, `mean_ic`, `complete`, `within_tie_tolerance`, `selected` |
+
+`typed_predictions`, `typed_ic_table` and `typed_failures` build them. `typed_ic_table` is public because selection reads IC tables and nothing else, so stating a table outright is how the selection rule is tested — and reviewed — on its own.
+
+### Synthetic reproduction
+
+```
+uv run --locked --offline pytest tests/unit/test_models.py -q
+```
+
+A hundred and forty-one offline tests. The fitted scaler statistics are checked against exact `Fraction` arithmetic over the fixture's own integer ladder: at the January 2010 cutoff the eligible history is two complete cohorts, so every feature column holds the integers 1..18 and the scaler's mean and population standard deviation must be those of 1..18 — `19/2` and `sqrt(323/12)`, matched to the last bit. The rank IC is checked against rank vectors written out by hand and correlated with a formula spelled out in the test. The selection rule is exercised on monthly IC tables stated outright, including an exact tie, a difference of `5e-13`, and one of `2e-12`, with each case's premise asserted before its outcome.
+
+### Numerical tolerances and limitations
+
+- `IC_TIE_TOLERANCE` is `1e-12`, applied to unrounded means. `REPRODUCIBILITY_TOLERANCE` is `1e-12`: the Ridge solve is a deterministic dense factorization, so repeated execution on identical inputs agrees exactly in practice on one build, and the tests assert exact equality of scores. The declared tolerance is the contract, not a measured error, and it is not a claim of bitwise equality across BLAS or platform combinations.
+- The scaler reports the **population** standard deviation (`ddof=0`), which is scikit-learn's definition and not the sample standard deviation used elsewhere in the protocol for volatility.
+- **Nothing after December 2017 is reachable through this module.** The boundary is `DEVELOPMENT_LAST_PREDICTION_MONTH`, the end of the *development period* — not the start of the named holdout. Refusing only January 2018 to December 2025 would not be enough: a later prediction month such as January 2026 lies outside that window, yet its expanding training history reaches back into the protected period and would fit on those labels. `refuse_post_development_months` is the single guard behind every public entry point that fits, predicts, scores, selects, or builds one of this module's tables — `fit_month`, `run_candidate`, `validate_predictions`, `score_candidate`, `mean_ic`, `select_alpha`, `typed_predictions`, `typed_ic_table` and `typed_failures`. There is deliberately no override: no flag, no keyword, no environment variable. The diagnostic distinguishes a month inside the named holdout from one beyond it, because they are different facts. There is no lower bound, so a pre-2010 prediction month stays available for exercising chronological training on synthetic fixtures. This is **not** the final-evaluation gate and does not stand in for it: an authorized final run is implemented under STR-013's freeze manifest and STR-014's explicit mode and owner authorization, reaching the protected period through that ticket's own guarded entry point rather than by relaxing this one.
+- The monthly rank IC lives here because it is the selection criterion. STR-012 owns the mandatory reporting metrics and should reuse this definition rather than restate it; Sharpe, CAGR, information ratio and drawdown are not implemented.
+- No random forest, momentum-only ablation, additional alpha, new feature, feature selection, random cross-validation, experiment registration, freeze logic or final evaluation is implemented. Those are STR-010 through STR-016.
+- The reserved holdout has not been evaluated, and no development candidate experiment has been run.
 
 ## Explicit data acquisition
 
