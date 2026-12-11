@@ -36,7 +36,10 @@ not given them. When coverage is incomplete or any candidate-month failed, selec
 
 Nothing here runs the real development experiment: that needs STR-011's complete
 experiment register and accepted STR-004 inputs. The reserved January 2018-December 2025
-holdout is refused by default; see :func:`run_candidate`.
+holdout is unreachable through this module at all: :func:`refuse_reserved_months` is the
+single guard behind every public entry point that fits, predicts, scores or selects, and
+there is no override. An authorized final run is implemented under STR-013's freeze and
+STR-014's explicit mode, through that ticket's own guarded entry point.
 """
 
 from __future__ import annotations
@@ -176,6 +179,41 @@ def _raise(table: str, rule: str, detail: str, keys: Sequence[str] = ()) -> None
 
 def _month_id(month: object) -> str:
     return pd.Timestamp(month).strftime("%Y-%m")
+
+
+def is_reserved_month(entry_month: object) -> bool:
+    """Whether an entry month lies in the reserved final holdout."""
+    month = features.month_label(entry_month)
+    return splits.FINAL_HOLDOUT_FIRST_ENTRY_MONTH <= month <= splits.FINAL_HOLDOUT_LAST_ENTRY_MONTH
+
+
+def refuse_reserved_months(months: Sequence[object], *, table: str, context: str) -> None:
+    """Refuse any month inside the reserved final holdout, naming it.
+
+    This is the single guard behind every public entry point that fits, predicts,
+    scores, or selects. There is deliberately **no** override: no flag, no environment
+    variable, no keyword. STR-009's public API has no route into the reserved window at
+    all, so neither a development call nor a mistaken one can open it.
+
+    This is not the final-evaluation gate and does not stand in for it. An authorized
+    final run is implemented under STR-013's freeze manifest and STR-014's explicit
+    mode and owner authorization; it will reach the reserved window through that
+    ticket's own guarded entry point, not by relaxing this one.
+    """
+    reserved = sorted({_month_id(month) for month in months if is_reserved_month(month)})
+    if reserved:
+        _raise(
+            table,
+            "reserved_holdout_month",
+            (
+                f"{context} names a month inside the reserved "
+                f"{_month_id(splits.FINAL_HOLDOUT_FIRST_ENTRY_MONTH)} to "
+                f"{_month_id(splits.FINAL_HOLDOUT_LAST_ENTRY_MONTH)} holdout. STR-009 has no "
+                "route into it: an authorized final evaluation is implemented under "
+                "STR-013's freeze and STR-014's explicit mode, never by an override here"
+            ),
+            tuple(reserved[:8]),
+        )
 
 
 def model_id(alpha: object) -> str:
@@ -454,16 +492,22 @@ def fit_month(
     then transformed by that fitted scaler and scored -- it is never fitted on, and its
     own label is excluded from training by STR-006 whether or not it has resolved.
 
+    This is the shared boundary every public fitting path goes through, so it is also
+    where a reserved-holdout month is refused: see :func:`refuse_reserved_months`.
+
     Returns a :class:`MonthlyFit` whose ``predictions`` hold exactly nine finite scores.
-    Raises :class:`DataContractError` for an alpha outside the grid, a missing
-    experiment id, an ineligible or incomplete training set, a misaligned or duplicated
-    key, a nonfinite feature or label, or a prediction cohort that is not whole.
+    Raises :class:`DataContractError` for a reserved prediction month, an alpha outside
+    the grid, a missing experiment id, an ineligible or incomplete training set, a
+    misaligned or duplicated key, a nonfinite feature or label, or a prediction cohort
+    that is not whole.
     """
     value = _check_alpha(alpha)
     identifier = model_id(value)
     experiment = _check_experiment_id(experiment_id)
+    month = features.month_label(prediction_month)
+    refuse_reserved_months((month,), table="predictions", context="the prediction month")
 
-    split = splits.training_split(features_table, labels_table, prediction_month=prediction_month)
+    split = splits.training_split(features_table, labels_table, prediction_month=month)
     x, y, keys = aligned_training_matrix(split.training_predictors(), split.training_targets())
 
     batch = split.prediction_predictors()
@@ -549,6 +593,9 @@ def validate_predictions(predictions: pd.DataFrame) -> pd.DataFrame:
         _raise("predictions", "required_columns", "the predictions table lacks columns", missing)
     if predictions.empty:
         return predictions
+    refuse_reserved_months(
+        predictions["entry_month"], table="predictions", context="the predictions table"
+    )
 
     keyed = predictions.set_index(list(PREDICTIONS_KEY))
     if keyed.index.has_duplicates:
@@ -694,7 +741,6 @@ def run_candidate(
     prediction_months: Sequence[object],
     alpha: object,
     experiment_id: object,
-    allow_reserved: bool = False,
 ) -> CandidateRun:
     """Refit one candidate at each requested month, preserving every failure.
 
@@ -703,11 +749,9 @@ def run_candidate(
     produces no prediction, and the pass continues, so one bad month cannot hide the
     rest and cannot quietly disappear either.
 
-    ``allow_reserved`` is a default-safe guard, not the final-evaluation gate: with it
-    False -- the default -- a prediction month inside the reserved January 2018-December
-    2025 holdout is refused by name, so an ordinary development call cannot open the
-    holdout by accident. The real gate, with its freeze manifest and owner
-    authorization, is STR-011's and STR-013's; this flag does not stand in for it.
+    A reserved-holdout month is refused **before** any fitting begins, so it raises
+    rather than being absorbed into the per-month failure record. There is no override:
+    see :func:`refuse_reserved_months`.
 
     Only invalid-input errors are captured -- :class:`DataContractError` is itself a
     ``ValueError``, and so is what scikit-learn raises for an unusable design matrix.
@@ -718,8 +762,7 @@ def run_candidate(
     identifier = model_id(value)
     experiment = _check_experiment_id(experiment_id)
     months = _requested_months(prediction_months)
-    if not allow_reserved:
-        _refuse_reserved(months)
+    refuse_reserved_months(months, table="predictions", context="the prediction schedule")
 
     prediction_rows: list[pd.DataFrame] = []
     failure_rows: list[dict[str, object]] = []
@@ -793,29 +836,6 @@ def _requested_months(prediction_months: Sequence[object]) -> tuple[pd.Timestamp
             tuple(_month_id(month) for month in months),
         )
     return months
-
-
-def _refuse_reserved(months: Sequence[pd.Timestamp]) -> None:
-    reserved = sorted(
-        {
-            _month_id(month)
-            for month in months
-            if splits.FINAL_HOLDOUT_FIRST_ENTRY_MONTH
-            <= month
-            <= splits.FINAL_HOLDOUT_LAST_ENTRY_MONTH
-        }
-    )
-    if reserved:
-        _raise(
-            "predictions",
-            "reserved_holdout_month",
-            (
-                "a prediction month lies in the reserved January 2018-December 2025 holdout; "
-                "ordinary development never opens it. A final run is authorized separately, "
-                "under STR-013's freeze and STR-014's explicit mode"
-            ),
-            tuple(reserved[:8]),
-        )
 
 
 def _trace_or_none(
@@ -925,6 +945,10 @@ def score_candidate(run: CandidateRun, labels_table: pd.DataFrame) -> pd.DataFra
     and labels are aligned by ``(ticker, entry_month)``; a month whose nine labels are
     not all present is **not** scored, and nothing is imputed to make it scorable.
 
+    A reserved-holdout month is refused here too. :class:`CandidateRun` is a plain
+    public record, so a caller could assemble one by hand; scoring checks the months it
+    is actually handed rather than trusting where they came from.
+
     Returns one row per scored month with its IC, its no-information flag, and the
     number of observations behind it.
     """
@@ -935,6 +959,9 @@ def score_candidate(run: CandidateRun, labels_table: pd.DataFrame) -> pd.DataFra
         _raise("observations", "required_columns", "the labels table lacks columns", missing)
     if run.predictions.empty:
         return typed_ic_table(())
+    refuse_reserved_months(
+        run.predictions["entry_month"], table="predictions", context="the scored predictions"
+    )
 
     realized = _keyed(
         labels_table[["ticker", "entry_month", LABEL_COLUMN]], "observations", "label"
@@ -982,8 +1009,13 @@ def mean_ic(ic_table: pd.DataFrame) -> float:
     Every scored month counts, a flagged no-information month included: its ``IC = 0``
     is a result, not a gap. The sum is formed with :func:`math.fsum`, so the mean is
     the correctly rounded quotient of an exact sum and is independent of month order.
+
+    The table is validated first, so a contradictory or out-of-range record cannot be
+    averaged into a candidate's mean, and a reserved-holdout month cannot be averaged
+    at all.
     """
-    values = [float(value) for value in ic_table["ic"]]
+    validated = _check_ic_table(ic_table)
+    values = [float(value) for value in validated["ic"]]
     if not values:
         _raise("metrics", "empty_ic_table", "a mean monthly IC needs at least one scored month")
     return math.fsum(values) / len(values)
@@ -1026,18 +1058,152 @@ class AlphaSelection:
         return tuple(sorted(float(value) for value in tied["alpha"]))
 
 
+@dataclass(frozen=True)
+class _CandidateEvidence:
+    """One candidate's validated evidence: the single source of its summary and reasons.
+
+    Every field is read once from the supplied IC tables and failure records, and both
+    :meth:`blocking_reasons` and :meth:`complete` are derived from these fields alone.
+    That is what keeps the candidate summary and the withholding decision from
+    contradicting each other: there is no second, independent judgement of coverage.
+    """
+
+    alpha: float
+    experiment_id: str
+    present: bool
+    scored_months: tuple[pd.Timestamp, ...]
+    missing_months: tuple[pd.Timestamp, ...]
+    unexpected_months: tuple[pd.Timestamp, ...]
+    duplicate_months: tuple[pd.Timestamp, ...]
+    short_months: tuple[pd.Timestamp, ...]
+    failed_months: tuple[pd.Timestamp, ...]
+    no_information_months: int
+    mean: float | None
+
+    @property
+    def model_id(self) -> str:
+        return model_id(self.alpha)
+
+    @property
+    def blocking_reasons(self) -> tuple[str, ...]:
+        """Every condition that bars this candidate from a fair comparison."""
+        reasons: list[str] = []
+        if not self.present:
+            reasons.append(WITHHELD_MISSING_CANDIDATE)
+        if self.duplicate_months:
+            reasons.append(WITHHELD_DUPLICATE_CANDIDATE)
+        if self.missing_months or self.unexpected_months:
+            reasons.append(WITHHELD_INCOMPLETE_COVERAGE)
+        if self.short_months:
+            reasons.append(WITHHELD_INCOMPLETE_COHORT)
+        if self.failed_months:
+            reasons.append(WITHHELD_FAILED_CANDIDATE)
+        return tuple(reasons)
+
+    @property
+    def complete(self) -> bool:
+        """True only when nothing blocks this candidate and it has a mean to compare."""
+        return not self.blocking_reasons and self.mean is not None
+
+    def summary_row(self, requested: int) -> dict[str, object]:
+        return {
+            "model_id": self.model_id,
+            "alpha": self.alpha,
+            "experiment_id": self.experiment_id,
+            "requested_months": requested,
+            "scored_months": len(self.scored_months),
+            "no_information_months": self.no_information_months,
+            "failed_months": len(self.failed_months),
+            "mean_ic": float("nan") if self.mean is None else self.mean,
+            "complete": self.complete,
+            "within_tie_tolerance": False,
+            "selected": False,
+        }
+
+
+def _candidate_evidence(
+    alpha: float,
+    tables: Sequence[pd.DataFrame],
+    failures: pd.DataFrame,
+    months: tuple[pd.Timestamp, ...],
+) -> _CandidateEvidence:
+    """Read one candidate's evidence from the validated tables and failure records.
+
+    Failures are counted for every required alpha, including one whose IC table is
+    entirely absent: a candidate that failed to produce a result is not the same as one
+    that was never run, and the summary must show both facts rather than losing the
+    failure because there is no table to attach it to.
+    """
+    present = [table.loc[table["alpha"] == alpha] for table in tables]
+    present = [table for table in present if not table.empty]
+    failed = failures.loc[failures["alpha"] == alpha] if not failures.empty else failures
+    failed_months = tuple(
+        sorted(features.month_label(month) for month in failed["entry_month"].unique())
+    )
+
+    if not present:
+        return _CandidateEvidence(
+            alpha=alpha,
+            experiment_id=",".join(sorted({str(item) for item in failed["experiment_id"]})),
+            present=False,
+            scored_months=(),
+            missing_months=months,
+            unexpected_months=(),
+            duplicate_months=(),
+            short_months=(),
+            failed_months=failed_months,
+            no_information_months=0,
+            mean=None,
+        )
+
+    combined = pd.concat(present, ignore_index=True)
+    scored = tuple(
+        sorted(features.month_label(month) for month in combined["entry_month"].unique())
+    )
+    duplicated = combined.loc[combined.duplicated(subset=list(IC_KEY), keep=False)]
+    usable = combined.loc[
+        [features.month_label(month) in set(months) for month in combined["entry_month"]]
+    ]
+    return _CandidateEvidence(
+        alpha=alpha,
+        experiment_id=",".join(sorted({str(item) for item in combined["experiment_id"]})),
+        present=True,
+        scored_months=scored,
+        missing_months=tuple(month for month in months if month not in set(scored)),
+        unexpected_months=tuple(month for month in scored if month not in set(months)),
+        duplicate_months=tuple(
+            sorted(features.month_label(month) for month in duplicated["entry_month"].unique())
+        ),
+        short_months=tuple(
+            sorted(
+                features.month_label(row.entry_month)
+                for row in combined.itertuples(index=False)
+                if int(row.observations) != COHORT_SIZE
+            )
+        ),
+        failed_months=failed_months,
+        no_information_months=int(combined["no_information"].sum()),
+        mean=mean_ic(usable) if not usable.empty else None,
+    )
+
+
 def select_alpha(
     ic_tables: Sequence[pd.DataFrame],
     *,
     required_months: Sequence[object],
     failures: pd.DataFrame | None = None,
-    required_alphas: Sequence[float] = ALPHA_GRID,
 ) -> AlphaSelection:
     """Choose the development alpha from monthly IC tables alone, or withhold.
 
     Selection sees nothing but monthly ICs and coverage. It is not given a fitted model,
     a portfolio return, a fee, a Sharpe ratio, or any holdout quantity, so none of those
     can influence it.
+
+    The candidate grid is :data:`ALPHA_GRID` and is not configurable: a selection is a
+    comparison of all three approved candidates, so a subset or a substitution cannot
+    produce one. ``required_months`` stays configurable, because a synthetic fixture
+    legitimately covers a few months rather than the protocol's 96; a reserved-holdout
+    month is refused there and in the IC tables alike.
 
     The rule, applied to unrounded means:
 
@@ -1047,106 +1213,54 @@ def select_alpha(
        maximum -- each compared with the maximum itself, not pairwise with the others;
     4. choose the largest alpha among those kept.
 
-    Selection is **withheld** unless every required candidate covers exactly the
-    required months, each with a whole nine-ETF cohort, and no candidate-month failed.
-    An incomplete candidate is never dropped to leave a winner: a run that cannot be
-    compared fairly produces evidence and no decision.
+    Selection is **withheld** unless all three candidates cover exactly the required
+    months, without duplication, each month with a whole nine-ETF cohort, and no
+    candidate-month failed. An incomplete candidate is never dropped to leave a winner:
+    a run that cannot be compared fairly produces evidence and no decision. The
+    evidence behind that decision is the same ``_CandidateEvidence`` the per-candidate
+    summary is built from, so ``candidates`` and ``withheld_reasons`` cannot disagree.
     """
     months = _required_months(required_months)
-    wanted = tuple(_check_alpha(value) for value in required_alphas)
-    if len(set(wanted)) != len(wanted):
-        _raise(
-            "metrics",
-            "duplicate_required_alpha",
-            "each required alpha is named once",
-            tuple(f"{value:g}" for value in wanted),
-        )
-
     tables = [_check_ic_table(table) for table in ic_tables]
     recorded = typed_failures(()) if failures is None else _check_failures(failures)
 
-    by_alpha: dict[float, list[pd.DataFrame]] = {}
-    for table in tables:
-        for value in sorted({float(item) for item in table["alpha"]}):
-            by_alpha.setdefault(value, []).append(table.loc[table["alpha"] == value])
-
-    unexpected = sorted({f"alpha={value:g}" for value in by_alpha if value not in set(wanted)})
+    supplied = {float(value) for table in tables for value in table["alpha"]}
+    supplied |= {float(value) for value in recorded["alpha"]} if not recorded.empty else set()
+    unexpected = sorted({f"alpha={value:g}" for value in supplied if value not in set(ALPHA_GRID)})
     if unexpected:
         _raise(
             "metrics",
             "unexpected_candidate",
             (
-                "an IC table names an alpha the selection did not require; the candidate "
-                "grid is fixed and a result outside it cannot be compared"
+                f"the approved candidate grid is {ALPHA_GRID}; a result outside it cannot "
+                "be compared and cannot contribute to a selection"
             ),
             tuple(unexpected),
         )
 
-    reasons: list[str] = []
-    rows: list[dict[str, object]] = []
-    for value in wanted:
-        present = by_alpha.get(value, [])
-        identifier = model_id(value)
-        if not present:
-            reasons.append(f"{WITHHELD_MISSING_CANDIDATE}|alpha={value:g}")
-            rows.append(_candidate_row(identifier, value, "", months, None, None, failed=0))
-            continue
-        combined = pd.concat(present, ignore_index=True)
-        if combined.duplicated(subset=list(IC_KEY)).any():
-            reasons.append(f"{WITHHELD_DUPLICATE_CANDIDATE}|alpha={value:g}")
-        experiment = ",".join(sorted({str(item) for item in combined["experiment_id"]}))
-
-        scored = tuple(
-            sorted(features.month_label(month) for month in combined["entry_month"].unique())
-        )
-        absent = tuple(month for month in months if month not in set(scored))
-        extra = tuple(month for month in scored if month not in set(months))
-        if absent or extra:
-            reasons.append(f"{WITHHELD_INCOMPLETE_COVERAGE}|alpha={value:g}")
-        short = tuple(
-            _month_id(row.entry_month)
-            for row in combined.itertuples(index=False)
-            if int(row.observations) != COHORT_SIZE
-        )
-        if short:
-            reasons.append(f"{WITHHELD_INCOMPLETE_COHORT}|alpha={value:g}")
-
-        failed = recorded.loc[recorded["alpha"] == value] if not recorded.empty else recorded
-        if not failed.empty:
-            reasons.append(f"{WITHHELD_FAILED_CANDIDATE}|alpha={value:g}")
-
-        usable = combined.loc[
-            [features.month_label(month) in set(months) for month in combined["entry_month"]]
-        ]
-        average = mean_ic(usable) if not usable.empty else None
-        rows.append(
-            _candidate_row(
-                identifier,
-                value,
-                experiment,
-                months,
-                scored,
-                average,
-                failed=len(failed),
-                no_information=int(combined["no_information"].sum()),
-            )
-        )
-
+    evidence = [_candidate_evidence(alpha, tables, recorded, months) for alpha in ALPHA_GRID]
+    rows = [item.summary_row(len(months)) for item in evidence]
     candidates = pd.DataFrame(rows, columns=list(CANDIDATE_COLUMNS))
+
+    reasons = tuple(
+        sorted(
+            f"{reason}|alpha={item.alpha:g}"
+            for item in evidence
+            for reason in item.blocking_reasons
+        )
+    )
     if reasons:
-        candidates["within_tie_tolerance"] = False
-        candidates["selected"] = False
         return AlphaSelection(
             alpha=None,
             model_id=None,
             best_mean_ic=None,
             candidates=_typed_candidates(candidates),
             required_months=months,
-            withheld_reasons=tuple(sorted(set(reasons))),
+            withheld_reasons=reasons,
             failures=recorded,
         )
 
-    best = max(float(value) for value in candidates["mean_ic"])
+    best = max(float(item.mean) for item in evidence)  # type: ignore[arg-type]
     candidates["within_tie_tolerance"] = [
         best - float(value) <= IC_TIE_TOLERANCE for value in candidates["mean_ic"]
     ]
@@ -1164,32 +1278,6 @@ def select_alpha(
     )
 
 
-def _candidate_row(
-    identifier: str,
-    alpha: float,
-    experiment: str,
-    months: Sequence[pd.Timestamp],
-    scored: Sequence[pd.Timestamp] | None,
-    average: float | None,
-    *,
-    failed: int,
-    no_information: int = 0,
-) -> dict[str, object]:
-    return {
-        "model_id": identifier,
-        "alpha": alpha,
-        "experiment_id": experiment,
-        "requested_months": len(months),
-        "scored_months": 0 if scored is None else len(scored),
-        "no_information_months": no_information,
-        "failed_months": failed,
-        "mean_ic": float("nan") if average is None else average,
-        "complete": scored is not None and sorted(scored) == sorted(months) and failed == 0,
-        "within_tie_tolerance": False,
-        "selected": False,
-    }
-
-
 def _required_months(required_months: Sequence[object]) -> tuple[pd.Timestamp, ...]:
     months = tuple(features.month_label(value) for value in required_months)
     if not months:
@@ -1202,31 +1290,99 @@ def _required_months(required_months: Sequence[object]) -> tuple[pd.Timestamp, .
             "a required month appears twice",
             tuple(repeated),
         )
+    refuse_reserved_months(months, table="metrics", context="the selection schedule")
     return tuple(sorted(months))
 
 
-def _check_ic_table(table: pd.DataFrame) -> pd.DataFrame:
-    missing = tuple(name for name in IC_COLUMNS if name not in table.columns)
-    if missing:
-        _raise("metrics", "required_columns", "an IC table lacks columns", missing)
-    if table.empty:
-        return typed_ic_table(())
-    values = table["ic"].to_numpy(dtype="float64")
-    invalid = ~np.isfinite(values)
-    if invalid.any():
+def _check_ic_records(frame: pd.DataFrame) -> None:
+    """Validate IC records *before* any dtype coercion can hide their original values.
+
+    This runs inside :func:`typed_ic_table`, so the public construction path and the
+    validation path cannot disagree about what a legitimate record is -- there is only
+    one rule, and building a table applies it.
+
+    Coercing first would destroy the evidence: ``astype(bool)`` turns a missing value
+    into ``True`` and a ``0.9`` into nothing at all, so a contradictory record would
+    arrive looking well formed. Each check below therefore reads the value as given.
+
+    A monthly IC is a Spearman correlation, so it must be finite and lie in
+    ``[-1, 1]``; a value outside that is fabricated or corrupted, not a result. The
+    ``no_information`` flag must be a genuine boolean, and when it is set the IC must
+    be exactly zero -- that pairing *is* the protocol's record of an undefined month,
+    and a flagged non-zero IC is contradictory evidence. It is refused rather than
+    quietly zeroed, because silently rewriting a candidate's score is how a selection
+    stops meaning anything.
+    """
+    if frame.empty:
+        return
+
+    flags = list(frame["no_information"])
+    invalid = [index for index, value in enumerate(flags) if not isinstance(value, bool | np.bool_)]
+    if invalid:
+        offenders = frame.iloc[invalid]
+        _raise(
+            "metrics",
+            "invalid_no_information_flag",
+            (
+                "every 'no_information' value must be a genuine boolean; a missing value, "
+                "a number, or a string is refused rather than coerced, because having a "
+                "truth value is not the same as stating one"
+            ),
+            tuple(
+                f"{row.model_id}|{_month_id(row.entry_month)}"
+                f"|{type(row.no_information).__name__}={row.no_information!r}"
+                for row in offenders.head(8).itertuples(index=False)
+            ),
+        )
+
+    values = np.asarray([float(value) for value in frame["ic"]], dtype="float64")
+    nonfinite = ~np.isfinite(values)
+    if nonfinite.any():
         _raise(
             "metrics",
             "nonfinite_ic",
             "every monthly IC must be finite; an undefined month is recorded as flagged zero",
             tuple(
                 f"{row.model_id}|{_month_id(row.entry_month)}"
-                for row in table.loc[invalid].head(8).itertuples(index=False)
+                for row in frame.loc[nonfinite].head(8).itertuples(index=False)
             ),
         )
+    out_of_range = (values < -1.0) | (values > 1.0)
+    if out_of_range.any():
+        _raise(
+            "metrics",
+            "ic_out_of_range",
+            (
+                "a monthly IC is a rank correlation and must lie in [-1, 1]; a value "
+                "outside it is fabricated or corrupted evidence, not a result"
+            ),
+            tuple(
+                f"{row.model_id}|{_month_id(row.entry_month)}|ic={row.ic!r}"
+                for row in frame.loc[out_of_range].head(8).itertuples(index=False)
+            ),
+        )
+
+    contradictory = [
+        f"{row.model_id}|{_month_id(row.entry_month)}|ic={row.ic!r}"
+        for row in frame.itertuples(index=False)
+        if bool(row.no_information) and float(row.ic) != 0.0
+    ]
+    if contradictory:
+        _raise(
+            "metrics",
+            "contradictory_ic_record",
+            (
+                "a month flagged as carrying no information must record an IC of exactly "
+                "zero; a flagged non-zero IC contradicts itself and is refused, never "
+                "silently rewritten to zero"
+            ),
+            tuple(contradictory[:8]),
+        )
+
     mismatched = sorted(
         {
             f"{row.model_id}|alpha={row.alpha!r}"
-            for row in table.itertuples(index=False)
+            for row in frame.itertuples(index=False)
             if row.model_id != model_id(row.alpha)
         }
     )
@@ -1237,13 +1393,37 @@ def _check_ic_table(table: pd.DataFrame) -> pd.DataFrame:
             "each model_id in an IC table must name exactly its own alpha",
             tuple(mismatched[:8]),
         )
+
+
+def _check_ic_table(table: pd.DataFrame) -> pd.DataFrame:
+    """Validate a supplied IC table and return it typed.
+
+    The record-level rules live in :func:`_check_ic_records` and are applied by
+    :func:`typed_ic_table`, so this path and the construction path share one
+    definition of a legitimate record.
+    """
+    missing = tuple(name for name in IC_COLUMNS if name not in table.columns)
+    if missing:
+        _raise("metrics", "required_columns", "an IC table lacks columns", missing)
+    if table.empty:
+        return typed_ic_table(())
+    refuse_reserved_months(table["entry_month"], table="metrics", context="an IC table")
     return typed_ic_table(table.to_dict("records"))
 
 
 def _check_failures(failures: pd.DataFrame) -> pd.DataFrame:
+    """Validate supplied failure records so a candidate's failures cannot be mislabelled.
+
+    A failure record is evidence that blocks a selection, so its identity matters as
+    much as a prediction's: a record whose ``model_id`` does not name its own alpha
+    could attach one candidate's failure to another, and a record inside the reserved
+    window has no legitimate source under STR-009.
+    """
     missing = tuple(name for name in FAILURES_COLUMNS if name not in failures.columns)
     if missing:
         _raise("predictions", "required_columns", "a failures table lacks columns", missing)
+    if failures.empty:
+        return typed_failures(())
     unknown = sorted({str(stage) for stage in failures["stage"]} - set(FAILURE_STAGES))
     if unknown:
         _raise(
@@ -1252,6 +1432,24 @@ def _check_failures(failures: pd.DataFrame) -> pd.DataFrame:
             f"a failure stage must be one of {FAILURE_STAGES}",
             tuple(unknown),
         )
+    mismatched = sorted(
+        {
+            f"{row.model_id}|alpha={row.alpha!r}"
+            for row in failures.itertuples(index=False)
+            if row.model_id != model_id(row.alpha)
+        }
+    )
+    if mismatched:
+        _raise(
+            "predictions",
+            "ambiguous_candidate_identity",
+            (
+                "each model_id in a failures table must name exactly its own alpha, so one "
+                "candidate's failure cannot be recorded against another"
+            ),
+            tuple(mismatched[:8]),
+        )
+    refuse_reserved_months(failures["entry_month"], table="predictions", context="a failures table")
     return typed_failures(failures.to_dict("records"))
 
 
@@ -1303,14 +1501,20 @@ def typed_predictions(rows: Sequence[Mapping[str, object]]) -> pd.DataFrame:
 
 
 def typed_ic_table(rows: Sequence[Mapping[str, object]]) -> pd.DataFrame:
-    """Build a typed monthly IC table from explicit rows.
+    """Build a typed monthly IC table from explicit rows, validating each one first.
 
     :func:`score_candidate` produces these from predictions and realized labels. The
     constructor is public because selection reads IC tables and nothing else, so stating
     a table outright is how selection is tested, and reviewed, on its own.
+
+    Every record is checked by :func:`_check_ic_records` **before** any dtype is
+    applied, so a contradictory or out-of-range record is refused while its original
+    value is still visible rather than coerced into a plausible-looking one.
     """
+    records = list(rows)
+    _check_ic_records(pd.DataFrame(records, columns=list(IC_COLUMNS)))
     return _typed(
-        rows,
+        records,
         IC_COLUMNS,
         identifiers=("model_id", "experiment_id"),
         months=("entry_month",),

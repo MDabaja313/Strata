@@ -367,6 +367,8 @@ If either rank vector is constant the correlation is undefined. The protocol's a
 
 `score_candidate(run, labels)` is the only place a realized label meets a prediction, and it happens after the predictions exist. Scores and labels align by `(ticker, entry_month)`; a month missing any of its nine labels is not scored, and nothing is imputed to make it scorable.
 
+**An IC record is validated before any dtype is applied.** `typed_ic_table` applies the rules, so the public construction path and the validation path cannot disagree about what a legitimate record is. `no_information` must be a genuine boolean — a missing value, a number or a string is refused, not coerced, because `astype(bool)` would turn a missing value into `True` and hide the original. Every `ic` must be finite and lie in `[-1, 1]`, since a rank correlation outside that is fabricated or corrupted rather than a result. And when `no_information` is set, `ic` must be **exactly** zero: that pairing is the protocol's record of an undefined month, so a flagged non-zero IC is contradictory evidence and is refused rather than quietly rewritten to zero. A valid flagged zero is accepted and counts toward the mean.
+
 ### Fixed alpha selection
 
 ```python
@@ -377,14 +379,20 @@ selection = models.select_alpha(tables, required_months=months,
                                 failures=pd.concat([r.failures for r in runs]))
 ```
 
-`select_alpha` reads monthly IC tables and nothing else. It is not given a fitted model, a portfolio return, a fee, a Sharpe ratio or any holdout quantity, so none of those can influence it — and a test pins its parameter list to make that structural rather than a promise. The rule, on unrounded means:
+`select_alpha` reads monthly IC tables and nothing else. It is not given a fitted model, a portfolio return, a fee, a Sharpe ratio or any holdout quantity, so none of those can influence it — and a test pins its parameter list to make that structural rather than a promise.
+
+**The candidate grid is not configurable.** A selection is a comparison of all three approved candidates, so there is no argument for narrowing or substituting it: fewer than three withholds, and an alpha outside `ALPHA_GRID` is refused wherever it appears — in an IC table, in a failure record, or in a `model_id`. `required_months` stays configurable, because a synthetic fixture legitimately covers a few months rather than 96.
+
+The rule, on unrounded means:
 
 1. each candidate's arithmetic mean monthly IC over the required months, summed with `math.fsum` so the result is independent of month order;
 2. the greatest of those means;
 3. every candidate within `IC_TIE_TOLERANCE` (`1e-12`) of that **maximum** — each compared with the maximum itself, not pairwise with the others;
 4. the largest alpha among those kept.
 
-Selection is **withheld** unless every required candidate covers exactly the required months, each with a whole nine-ETF cohort, and no candidate-month failed. An incomplete candidate is never dropped to leave a winner. When it is withheld, `AlphaSelection.alpha` and `best_mean_ic` are `None`, `withheld_reasons` names each cause against its alpha — `missing_candidate`, `duplicate_candidate`, `incomplete_month_coverage`, `incomplete_cohort_coverage`, `failed_candidate_month` — and `candidates` is still returned with each mean that could be computed. A withheld decision leaves evidence, never nothing.
+Selection is **withheld** unless all three candidates cover exactly the required months, without duplication, each month with a whole nine-ETF cohort, and no candidate-month failed. An incomplete candidate is never dropped to leave a winner. When it is withheld, `AlphaSelection.alpha` and `best_mean_ic` are `None`, `withheld_reasons` names each cause against its alpha — `missing_candidate`, `duplicate_candidate`, `incomplete_month_coverage`, `incomplete_cohort_coverage`, `failed_candidate_month` — and `candidates` is still returned with each mean that could be computed. A withheld decision leaves evidence, never nothing.
+
+The summary and the reasons come from **one** derivation per candidate, so they cannot contradict each other: `complete` is true only when that candidate's own evidence raises none of those causes, and `failed_months` counts recorded failures even when the candidate reported no IC table at all — a candidate that failed is not the same as one that was never run, and the summary shows both facts. A test asserts the equivalence directly: every alpha named in a reason reports `complete=False`, and every alpha not named reports `complete=True`.
 
 `development_schedule()` is the protocol's 96 consecutive months, January 2010 to December 2017. The four `splits.REPORTING_BLOCKS` partition them **for reporting only**: they are not training resets and not cross-validation folds, because each month refits on the whole eligible history before it, so a block boundary changes nothing about the expanding window.
 
@@ -411,13 +419,13 @@ Selection is **withheld** unless every required candidate covers exactly the req
 uv run --locked --offline pytest tests/unit/test_models.py -q
 ```
 
-Fifty-five offline tests. The fitted scaler statistics are checked against exact `Fraction` arithmetic over the fixture's own integer ladder: at the January 2010 cutoff the eligible history is two complete cohorts, so every feature column holds the integers 1..18 and the scaler's mean and population standard deviation must be those of 1..18 — `19/2` and `sqrt(323/12)`, matched to the last bit. The rank IC is checked against rank vectors written out by hand and correlated with a formula spelled out in the test. The selection rule is exercised on monthly IC tables stated outright, including an exact tie, a difference of `5e-13`, and one of `2e-12`, with each case's premise asserted before its outcome.
+A hundred and three offline tests. The fitted scaler statistics are checked against exact `Fraction` arithmetic over the fixture's own integer ladder: at the January 2010 cutoff the eligible history is two complete cohorts, so every feature column holds the integers 1..18 and the scaler's mean and population standard deviation must be those of 1..18 — `19/2` and `sqrt(323/12)`, matched to the last bit. The rank IC is checked against rank vectors written out by hand and correlated with a formula spelled out in the test. The selection rule is exercised on monthly IC tables stated outright, including an exact tie, a difference of `5e-13`, and one of `2e-12`, with each case's premise asserted before its outcome.
 
 ### Numerical tolerances and limitations
 
 - `IC_TIE_TOLERANCE` is `1e-12`, applied to unrounded means. `REPRODUCIBILITY_TOLERANCE` is `1e-12`: the Ridge solve is a deterministic dense factorization, so repeated execution on identical inputs agrees exactly in practice on one build, and the tests assert exact equality of scores. The declared tolerance is the contract, not a measured error, and it is not a claim of bitwise equality across BLAS or platform combinations.
 - The scaler reports the **population** standard deviation (`ddof=0`), which is scikit-learn's definition and not the sample standard deviation used elsewhere in the protocol for volatility.
-- A prediction month inside the reserved January 2018-December 2025 holdout is refused by default. That is a default-safe guard, **not** the final-evaluation gate: the real gate, with its freeze manifest and owner authorization, is STR-011's and STR-013's, and this flag does not stand in for it.
+- **The reserved January 2018-December 2025 holdout is unreachable through this module.** `refuse_reserved_months` is the single guard behind every public entry point that fits, predicts, scores or selects — `fit_month`, `run_candidate`, `validate_predictions`, `score_candidate`, `mean_ic`, `select_alpha`, and the IC and failure tables they validate. There is deliberately no override: no flag, no keyword, no environment variable. This is **not** the final-evaluation gate and does not stand in for it: an authorized final run is implemented under STR-013's freeze manifest and STR-014's explicit mode and owner authorization, reaching the reserved window through that ticket's own guarded entry point rather than by relaxing this one.
 - The monthly rank IC lives here because it is the selection criterion. STR-012 owns the mandatory reporting metrics and should reuse this definition rather than restate it; Sharpe, CAGR, information ratio and drawdown are not implemented.
 - No random forest, momentum-only ablation, additional alpha, new feature, feature selection, random cross-validation, experiment registration, freeze logic or final evaluation is implemented. Those are STR-010 through STR-016.
 - The reserved holdout has not been evaluated, and no development candidate experiment has been run.

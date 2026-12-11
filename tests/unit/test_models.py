@@ -859,18 +859,12 @@ def test_an_alpha_outside_the_grid_is_refused():
         models.model_id(5.0)
     with pytest.raises(DataContractError, match="alpha_not_in_grid"):
         models.build_pipeline(0.1)
-    with pytest.raises(DataContractError, match="alpha_not_in_grid"):
-        models.select_alpha(
-            [ic_table(alpha, {"2010-01": 0.1}) for alpha in models.ALPHA_GRID],
-            required_months=ONE_MONTH,
-            required_alphas=(1.0, 10.0, 1000.0),
-        )
 
 
 def test_selection_is_given_no_portfolio_or_holdout_quantity():
     """Its only inputs are monthly ICs, coverage, and recorded failures."""
     parameters = set(inspect.signature(models.select_alpha).parameters)
-    assert parameters == {"ic_tables", "required_months", "failures", "required_alphas"}
+    assert parameters == {"ic_tables", "required_months", "failures"}
     tables = [ic_table(alpha, {"2010-01": 0.2}) for alpha in models.ALPHA_GRID]
     selection = models.select_alpha(tables, required_months=ONE_MONTH)
     assert set(selection.candidates.columns) == set(models.CANDIDATE_COLUMNS)
@@ -1104,18 +1098,680 @@ def test_the_reserved_holdout_is_refused_by_default(panel):
             )
     assert splits.FINAL_HOLDOUT_FIRST_ENTRY_MONTH == pd.Timestamp("2018-01-01")
     assert splits.FINAL_HOLDOUT_LAST_ENTRY_MONTH == pd.Timestamp("2025-12-01")
-    # The guard is a default, not the freeze gate: a caller must say so explicitly, and
-    # even then this synthetic panel holds no such cohort, so the month records a
-    # failure and publishes nothing rather than producing a holdout prediction.
-    opened = models.run_candidate(
+    # There is no override to pass: no flag, no keyword, no escape hatch.
+    with pytest.raises(TypeError, match="allow_reserved"):
+        models.run_candidate(
+            feature_table,
+            label_table,
+            prediction_months=("2018-01",),
+            alpha=10,
+            experiment_id=EXPERIMENT,
+            allow_reserved=True,  # type: ignore[call-arg]
+        )
+
+
+# =========================================================================
+# F. Codex review corrections (STR-009 round one)
+# =========================================================================
+
+RESERVED_MONTHS: tuple[str, ...] = ("2017-10", "2017-11", "2017-12", "2018-01")
+
+
+@pytest.fixture(scope="module")
+def reserved_seam_calendar() -> pd.DataFrame:
+    """A pinned calendar spanning the development/holdout seam."""
+    return data.build_session_calendar("2017-08-01", "2018-04-30")
+
+
+@pytest.fixture
+def reserved_panel(reserved_seam_calendar) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """A synthetic panel whose last cohort, January 2018, is reserved.
+
+    Entirely synthetic: the months are real calendar months, but every feature and
+    label is generated, so no holdout outcome exists here to be read even if a guard
+    were missing.
+    """
+    return model_panel(
+        reserved_seam_calendar, feature_months=RESERVED_MONTHS, label_months=RESERVED_MONTHS
+    )
+
+
+def raw_ic_frame(
+    alpha: float,
+    *,
+    ic: float = 0.0,
+    no_information: object = False,
+    month: str = "2010-01",
+    observations: int = 9,
+    identifier: str | None = None,
+) -> pd.DataFrame:
+    """One IC record as a raw frame, bypassing `typed_ic_table`'s own validation.
+
+    Needed because `typed_ic_table` now refuses an invalid record, so an invalid one
+    has to be stated directly to reach the validation boundary under test.
+    """
+    return pd.DataFrame(
+        [
+            {
+                "model_id": identifier or f"ridge_alpha_{alpha:g}",
+                "entry_month": pd.Timestamp(f"{month}-01"),
+                "alpha": alpha,
+                "experiment_id": EXPERIMENT,
+                "ic": ic,
+                "no_information": no_information,
+                "observations": observations,
+            }
+        ]
+    )
+
+
+def assert_summary_matches_reasons(selection: models.AlphaSelection) -> None:
+    """Every candidate named in a withholding reason is incomplete, and vice versa."""
+    blocked = {float(reason.split("alpha=")[1]) for reason in selection.withheld_reasons}
+    for row in selection.candidates.itertuples(index=False):
+        assert bool(row.complete) is (float(row.alpha) not in blocked), row
+    if selection.withheld_reasons:
+        assert selection.alpha is None
+        assert selection.best_mean_ic is None
+        assert not selection.candidates["selected"].any()
+    else:
+        assert selection.candidates["complete"].all()
+        assert int(selection.candidates["selected"].sum()) == 1
+
+
+# --- P1: no route into the reserved holdout ------------------------------
+
+
+def test_fit_month_refuses_a_reserved_prediction_month(reserved_panel):
+    """The shared public fitting boundary refuses January 2018 outright."""
+    feature_table, label_table = reserved_panel
+    # The panel genuinely holds that cohort, so only the guard stops the fit.
+    assert pd.Timestamp("2018-01-01") in set(feature_table["entry_month"])
+    with pytest.raises(DataContractError, match="reserved_holdout_month"):
+        models.fit_month(
+            feature_table,
+            label_table,
+            prediction_month="2018-01",
+            alpha=1,
+            experiment_id=EXPERIMENT,
+        )
+    # And every month of the reserved window, not merely its first.
+    for month in ("2018-01", "2021-07", "2025-12"):
+        with pytest.raises(DataContractError, match="reserved_holdout_month"):
+            models.fit_month(
+                feature_table,
+                label_table,
+                prediction_month=month,
+                alpha=10,
+                experiment_id=EXPERIMENT,
+            )
+
+
+def test_a_development_month_either_side_of_the_seam_still_fits(reserved_panel):
+    """The guard refuses the reserved window and nothing else."""
+    feature_table, label_table = reserved_panel
+    fit = models.fit_month(
         feature_table,
         label_table,
-        prediction_months=("2018-01",),
+        prediction_month="2017-12",
         alpha=10,
         experiment_id=EXPERIMENT,
-        allow_reserved=True,
     )
-    assert opened.predictions.empty
-    assert opened.complete is False
-    assert opened.failed_months == (pd.Timestamp("2018-01-01"),)
-    assert opened.failures["rule"].item() == "splits.prediction_cohort_missing"
+    assert len(fit.predictions) == len(UNIVERSE)
+    assert fit.prediction_month == pd.Timestamp("2017-12-01")
+    assert models.is_reserved_month("2017-12") is False
+    assert models.is_reserved_month("2018-01") is True
+    assert models.is_reserved_month("2025-12") is True
+    assert models.is_reserved_month("2026-01") is False
+
+
+def test_run_candidate_rejects_reserved_months_before_fitting(reserved_panel):
+    """It raises rather than absorbing the month into its failure record."""
+    feature_table, label_table = reserved_panel
+    with pytest.raises(DataContractError, match="reserved_holdout_month"):
+        models.run_candidate(
+            feature_table,
+            label_table,
+            prediction_months=("2018-01",),
+            alpha=1,
+            experiment_id=EXPERIMENT,
+        )
+    # Mixed schedules are refused whole: no development month is quietly predicted
+    # alongside a reserved one.
+    with pytest.raises(DataContractError, match="reserved_holdout_month"):
+        models.run_candidate(
+            feature_table,
+            label_table,
+            prediction_months=("2017-12", "2018-01"),
+            alpha=1,
+            experiment_id=EXPERIMENT,
+        )
+
+
+def test_run_candidate_has_no_reserved_override(reserved_panel):
+    """No flag, no keyword, no escape hatch."""
+    feature_table, label_table = reserved_panel
+    assert "allow_reserved" not in inspect.signature(models.run_candidate).parameters
+    assert "allow_reserved" not in inspect.signature(models.fit_month).parameters
+    with pytest.raises(TypeError, match="allow_reserved"):
+        models.run_candidate(
+            feature_table,
+            label_table,
+            prediction_months=("2018-01",),
+            alpha=1,
+            experiment_id=EXPERIMENT,
+            allow_reserved=True,  # type: ignore[call-arg]
+        )
+
+
+def test_public_scoring_cannot_evaluate_a_reserved_cohort(reserved_panel):
+    """A hand-assembled run carrying reserved predictions is refused at scoring."""
+    feature_table, label_table = reserved_panel
+    legitimate = models.run_candidate(
+        feature_table,
+        label_table,
+        prediction_months=("2017-12",),
+        alpha=1,
+        experiment_id=EXPERIMENT,
+    )
+    smuggled = legitimate.predictions.copy()
+    smuggled["entry_month"] = pd.Timestamp("2018-01-01")
+    forged = models.CandidateRun(
+        model_id=legitimate.model_id,
+        alpha=legitimate.alpha,
+        experiment_id=EXPERIMENT,
+        requested_months=(pd.Timestamp("2018-01-01"),),
+        predictions=smuggled,
+        failures=legitimate.failures,
+        trace=legitimate.trace,
+        fits=(),
+    )
+    with pytest.raises(DataContractError, match="reserved_holdout_month"):
+        models.score_candidate(forged, label_table)
+    with pytest.raises(DataContractError, match="reserved_holdout_month"):
+        models.validate_predictions(smuggled)
+    # The legitimate run still scores.
+    assert len(models.score_candidate(legitimate, label_table)) == 1
+
+
+def test_select_alpha_rejects_a_reserved_required_month():
+    tables = [ic_table(alpha, {"2018-01": 0.2}) for alpha in models.ALPHA_GRID]
+    with pytest.raises(DataContractError, match="reserved_holdout_month"):
+        models.select_alpha(tables, required_months=("2018-01",))
+    with pytest.raises(DataContractError, match="reserved_holdout_month"):
+        models.select_alpha(tables, required_months=("2010-01", "2025-12"))
+
+
+def test_reserved_months_cannot_enter_ic_or_failure_evidence():
+    """Neither a submitted IC table nor a submitted failure may name a reserved month."""
+    reserved = ic_table(1.0, {"2018-06": 0.2})
+    with pytest.raises(DataContractError, match="reserved_holdout_month"):
+        models.select_alpha(
+            [reserved, ic_table(10.0, {"2010-01": 0.2}), ic_table(100.0, {"2010-01": 0.2})],
+            required_months=ONE_MONTH,
+        )
+    with pytest.raises(DataContractError, match="reserved_holdout_month"):
+        models.mean_ic(reserved)
+
+    reserved_failure = models.typed_failures(
+        [
+            {
+                "model_id": "ridge_alpha_100",
+                "entry_month": pd.Timestamp("2019-03-01"),
+                "stage": models.STAGE_FIT,
+                "alpha": 100.0,
+                "experiment_id": EXPERIMENT,
+                "rule": "observations.nonfinite_value",
+                "detail": "d",
+            }
+        ]
+    )
+    with pytest.raises(DataContractError, match="reserved_holdout_month"):
+        models.select_alpha(
+            [ic_table(alpha, {"2010-01": 0.2}) for alpha in models.ALPHA_GRID],
+            required_months=ONE_MONTH,
+            failures=reserved_failure,
+        )
+
+
+# --- P2-1: the approved grid is not configurable -------------------------
+
+
+def test_select_alpha_has_no_configurable_grid():
+    assert "required_alphas" not in inspect.signature(models.select_alpha).parameters
+    with pytest.raises(TypeError, match="required_alphas"):
+        models.select_alpha(
+            [ic_table(1.0, {"2010-01": 0.3})],
+            required_months=ONE_MONTH,
+            required_alphas=[1],  # type: ignore[call-arg]
+        )
+
+
+@pytest.mark.parametrize("supplied", [1, 2])
+def test_fewer_than_three_candidates_cannot_produce_a_selection(supplied):
+    """A selection is a comparison of all three approved candidates."""
+    tables = [ic_table(alpha, {"2010-01": 0.3}) for alpha in models.ALPHA_GRID[:supplied]]
+    selection = models.select_alpha(tables, required_months=ONE_MONTH)
+    assert selection.selected is False
+    assert selection.alpha is None
+    missing = set(models.ALPHA_GRID[supplied:])
+    for alpha in missing:
+        assert f"{models.WITHHELD_MISSING_CANDIDATE}|alpha={alpha:g}" in selection.withheld_reasons
+    # Missing candidates stay visible in the evidence rather than disappearing.
+    assert len(selection.candidates) == 3
+    assert sorted(selection.candidates["alpha"]) == [1.0, 10.0, 100.0]
+    for alpha in missing:
+        row = selection.candidates.loc[selection.candidates["alpha"] == alpha].iloc[0]
+        assert int(row["scored_months"]) == 0
+        assert math.isnan(float(row["mean_ic"]))
+    assert_summary_matches_reasons(selection)
+
+
+def test_all_three_candidates_produce_a_selection():
+    tables = [
+        ic_table(1.0, {"2010-01": 0.1}),
+        ic_table(10.0, {"2010-01": 0.3}),
+        ic_table(100.0, {"2010-01": 0.2}),
+    ]
+    selection = models.select_alpha(tables, required_months=ONE_MONTH)
+    assert selection.selected is True
+    assert selection.alpha == 10.0
+    assert_summary_matches_reasons(selection)
+
+
+def test_a_substituted_alpha_is_refused():
+    """A candidate outside the approved grid cannot contribute to a selection."""
+    with pytest.raises(DataContractError, match="alpha_not_in_grid"):
+        models.typed_ic_table(
+            [
+                {
+                    "model_id": "ridge_alpha_5",
+                    "entry_month": pd.Timestamp("2010-01-01"),
+                    "alpha": 5.0,
+                    "experiment_id": EXPERIMENT,
+                    "ic": 0.9,
+                    "no_information": False,
+                    "observations": 9,
+                }
+            ]
+        )
+    # And through the validation path, stated as a raw frame.
+    with pytest.raises(DataContractError, match="alpha_not_in_grid"):
+        models.select_alpha(
+            [
+                ic_table(1.0, {"2010-01": 0.1}),
+                ic_table(10.0, {"2010-01": 0.1}),
+                raw_ic_frame(5.0, ic=0.9),
+            ],
+            required_months=ONE_MONTH,
+        )
+
+
+def test_the_tie_rules_still_hold_under_the_fixed_grid():
+    """Exact ties and the 1e-12 boundary behave exactly as before."""
+    exact = models.select_alpha(
+        [ic_table(alpha, {"2010-01": 0.125}) for alpha in models.ALPHA_GRID],
+        required_months=ONE_MONTH,
+    )
+    assert exact.alpha == 100.0
+    assert exact.tied_alphas == (1.0, 10.0, 100.0)
+
+    best, near, far = 0.2, 0.2 - 5e-13, 0.2 - 2e-12
+    assert best - near <= models.IC_TIE_TOLERANCE
+    assert best - far > models.IC_TIE_TOLERANCE
+    inside = models.select_alpha(
+        [
+            ic_table(1.0, {"2010-01": 0.0}),
+            ic_table(10.0, {"2010-01": best}),
+            ic_table(100.0, {"2010-01": near}),
+        ],
+        required_months=ONE_MONTH,
+    )
+    assert inside.tied_alphas == (10.0, 100.0)
+    assert inside.alpha == 100.0
+
+    outside = models.select_alpha(
+        [
+            ic_table(1.0, {"2010-01": 0.0}),
+            ic_table(10.0, {"2010-01": best}),
+            ic_table(100.0, {"2010-01": far}),
+        ],
+        required_months=ONE_MONTH,
+    )
+    assert outside.tied_alphas == (10.0,)
+    assert outside.alpha == 10.0
+
+
+# --- P2-2: contradictory IC evidence is refused --------------------------
+
+
+@pytest.mark.parametrize("ic", [0.9, -0.5, 1.0, -1.0, 1e-300])
+def test_a_flagged_non_zero_ic_is_refused(ic):
+    """`no_information=True` asserts an undefined month, which is an IC of zero."""
+    with pytest.raises(DataContractError, match="contradictory_ic_record"):
+        models.typed_ic_table(raw_ic_frame(100.0, ic=ic, no_information=True).to_dict("records"))
+    with pytest.raises(DataContractError, match="contradictory_ic_record"):
+        models.select_alpha(
+            [
+                ic_table(1.0, {"2010-01": 0.3}),
+                ic_table(10.0, {"2010-01": 0.2}),
+                raw_ic_frame(100.0, ic=ic, no_information=True),
+            ],
+            required_months=ONE_MONTH,
+        )
+
+
+def test_a_flagged_zero_is_valid_and_stays_in_the_mean():
+    """The legitimate pairing is accepted, and it counts toward the candidate's mean."""
+    flagged = models.typed_ic_table(
+        [
+            *raw_ic_frame(100.0, ic=0.6, month="2010-01").to_dict("records"),
+            *raw_ic_frame(100.0, ic=0.0, no_information=True, month="2010-02").to_dict("records"),
+        ]
+    )
+    assert int(flagged["no_information"].sum()) == 1
+    assert models.mean_ic(flagged) == pytest.approx(0.3, abs=1e-15)
+    # Dropping it would read as 0.6, so inclusion is what keeps the mean honest.
+    assert models.mean_ic(flagged.loc[~flagged["no_information"]]) == pytest.approx(0.6)
+
+    selection = models.select_alpha(
+        [
+            ic_table(1.0, {"2010-01": 0.1, "2010-02": 0.1}),
+            ic_table(10.0, {"2010-01": 0.1, "2010-02": 0.1}),
+            flagged,
+        ],
+        required_months=("2010-01", "2010-02"),
+    )
+    assert selection.selected is True
+    assert selection.alpha == 100.0  # 0.3 beats 0.1, flagged month included
+    row = selection.candidates.loc[selection.candidates["alpha"] == 100.0].iloc[0]
+    assert int(row["no_information_months"]) == 1
+    assert float(row["mean_ic"]) == pytest.approx(0.3, abs=1e-15)
+    assert_summary_matches_reasons(selection)
+
+
+@pytest.mark.parametrize("ic", [1.5, -1.5, 2.0, -100.0])
+def test_an_out_of_range_ic_is_refused(ic):
+    """A rank correlation lives in [-1, 1]; outside it the evidence is not a result."""
+    with pytest.raises(DataContractError, match="ic_out_of_range"):
+        models.typed_ic_table(raw_ic_frame(1.0, ic=ic).to_dict("records"))
+    with pytest.raises(DataContractError, match="ic_out_of_range"):
+        models.select_alpha(
+            [
+                raw_ic_frame(1.0, ic=ic),
+                ic_table(10.0, {"2010-01": 0.2}),
+                ic_table(100.0, {"2010-01": 0.1}),
+            ],
+            required_months=ONE_MONTH,
+        )
+
+
+@pytest.mark.parametrize("ic", [float("nan"), float("inf"), float("-inf")])
+def test_a_nonfinite_ic_is_refused(ic):
+    with pytest.raises(DataContractError, match="nonfinite_ic"):
+        models.typed_ic_table(raw_ic_frame(1.0, ic=ic).to_dict("records"))
+    with pytest.raises(DataContractError, match="nonfinite_ic"):
+        models.select_alpha(
+            [
+                raw_ic_frame(1.0, ic=ic),
+                ic_table(10.0, {"2010-01": 0.2}),
+                ic_table(100.0, {"2010-01": 0.1}),
+            ],
+            required_months=ONE_MONTH,
+        )
+
+
+@pytest.mark.parametrize(
+    ("label", "flag"),
+    [
+        ("nan", float("nan")),
+        ("pandas_na", pd.NA),
+        ("none", None),
+        ("one", 1),
+        ("zero", 0),
+        ("string_true", "True"),
+        ("string_false", "False"),
+        ("numpy_float", np.float64(1.0)),
+    ],
+)
+def test_a_non_boolean_no_information_flag_is_refused(label, flag):
+    """A truth value is not a decision: the flag must be a genuine boolean."""
+    with pytest.raises(DataContractError, match="invalid_no_information_flag"):
+        models.typed_ic_table(raw_ic_frame(1.0, no_information=flag).to_dict("records"))
+    with pytest.raises(DataContractError, match="invalid_no_information_flag"):
+        models.select_alpha(
+            [
+                raw_ic_frame(1.0, no_information=flag),
+                ic_table(10.0, {"2010-01": 0.2}),
+                ic_table(100.0, {"2010-01": 0.1}),
+            ],
+            required_months=ONE_MONTH,
+        )
+
+
+@pytest.mark.parametrize("flag", [True, False, np.True_, np.False_])
+def test_genuine_python_and_numpy_boolean_flags_are_accepted(flag):
+    ic = 0.0 if bool(flag) else 0.4
+    table = models.typed_ic_table(raw_ic_frame(1.0, ic=ic, no_information=flag).to_dict("records"))
+    assert table["no_information"].dtype == np.dtype(bool)
+    assert bool(table["no_information"].item()) is bool(flag)
+    assert models.mean_ic(table) == pytest.approx(ic, abs=1e-15)
+
+
+def test_the_construction_and_validation_paths_agree():
+    """Whatever `typed_ic_table` refuses, `select_alpha` refuses, and conversely."""
+    invalid = {
+        "contradictory": raw_ic_frame(100.0, ic=0.9, no_information=True),
+        "out_of_range": raw_ic_frame(100.0, ic=4.0),
+        "nonfinite": raw_ic_frame(100.0, ic=float("nan")),
+        "bad_flag": raw_ic_frame(100.0, no_information="yes"),
+        "wrong_identity": raw_ic_frame(100.0, identifier="ridge_alpha_10"),
+    }
+    for label, frame in invalid.items():
+        with pytest.raises(DataContractError) as constructing:
+            models.typed_ic_table(frame.to_dict("records"))
+        with pytest.raises(DataContractError) as validating:
+            models.select_alpha(
+                [ic_table(1.0, {"2010-01": 0.1}), ic_table(10.0, {"2010-01": 0.1}), frame],
+                required_months=ONE_MONTH,
+            )
+        assert constructing.value.rules == validating.value.rules, label
+
+
+def test_valid_spearman_and_tie_handling_are_unchanged():
+    """The IC arithmetic approved earlier still holds under the new validation."""
+    rising = [float(value) for value in range(1, 10)]
+    assert models.rank_ic(rising, rising) == (1.0, False)
+    assert models.rank_ic(rising, list(reversed(rising))) == (-1.0, False)
+    tied_ic, flagged = models.rank_ic(
+        [1.0, 1.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0], list(reversed(rising))
+    )
+    assert flagged is False
+    assert tied_ic == pytest.approx(-59.5 / math.sqrt(59.5 * 60.0), abs=1e-15)
+    assert models.rank_ic([2.0] * 9, rising) == (0.0, True)
+    # And every IC the function can produce is inside the range the tables require.
+    assert -1.0 <= tied_ic <= 1.0
+
+
+# --- P2-3: summaries agree with the withholding reasons ------------------
+
+
+def test_a_failure_counts_even_when_the_ic_table_is_missing():
+    """Case A: alpha 100 never reported, but its January failure was supplied."""
+    failures = models.typed_failures(
+        [
+            {
+                "model_id": "ridge_alpha_100",
+                "entry_month": pd.Timestamp("2010-01-01"),
+                "stage": models.STAGE_FIT,
+                "alpha": 100.0,
+                "experiment_id": EXPERIMENT,
+                "rule": "observations.nonfinite_value",
+                "detail": "a training feature was not finite",
+            }
+        ]
+    )
+    selection = models.select_alpha(
+        [ic_table(1.0, {"2010-01": 0.3}), ic_table(10.0, {"2010-01": 0.2})],
+        required_months=ONE_MONTH,
+        failures=failures,
+    )
+    assert selection.selected is False
+    row = selection.candidates.loc[selection.candidates["alpha"] == 100.0].iloc[0]
+    assert int(row["failed_months"]) == 1  # the finding: this used to report 0
+    assert int(row["scored_months"]) == 0
+    assert bool(row["complete"]) is False
+    assert math.isnan(float(row["mean_ic"]))
+    assert models.WITHHELD_FAILED_CANDIDATE + "|alpha=100" in selection.withheld_reasons
+    assert models.WITHHELD_MISSING_CANDIDATE + "|alpha=100" in selection.withheld_reasons
+    assert len(selection.failures) == 1
+    assert_summary_matches_reasons(selection)
+
+
+def test_an_eight_observation_cohort_is_not_complete():
+    """Case B: alpha 100 reported a short month and used to claim complete=True."""
+    selection = models.select_alpha(
+        [
+            ic_table(1.0, {"2010-01": 0.3}),
+            ic_table(10.0, {"2010-01": 0.2}),
+            ic_table(100.0, {"2010-01": 0.9}, observations=8),
+        ],
+        required_months=ONE_MONTH,
+    )
+    assert selection.selected is False
+    row = selection.candidates.loc[selection.candidates["alpha"] == 100.0].iloc[0]
+    assert bool(row["complete"]) is False  # the finding: this used to report True
+    assert int(row["scored_months"]) == 1
+    assert float(row["mean_ic"]) == pytest.approx(0.9)  # partial statistics preserved
+    assert selection.withheld_reasons == (models.WITHHELD_INCOMPLETE_COHORT + "|alpha=100",)
+    assert_summary_matches_reasons(selection)
+
+
+def test_a_duplicated_candidate_month_is_not_complete():
+    duplicated = models.typed_ic_table(
+        [*ic_rows(100.0, {"2010-01": 0.3}), *ic_rows(100.0, {"2010-01": 0.9})]
+    )
+    selection = models.select_alpha(
+        [ic_table(1.0, {"2010-01": 0.3}), ic_table(10.0, {"2010-01": 0.2}), duplicated],
+        required_months=ONE_MONTH,
+    )
+    assert selection.selected is False
+    row = selection.candidates.loc[selection.candidates["alpha"] == 100.0].iloc[0]
+    assert bool(row["complete"]) is False
+    assert selection.withheld_reasons == (models.WITHHELD_DUPLICATE_CANDIDATE + "|alpha=100",)
+    assert_summary_matches_reasons(selection)
+
+
+def test_a_missing_required_month_is_not_complete():
+    selection = models.select_alpha(
+        [
+            ic_table(1.0, {"2010-01": 0.1, "2010-02": 0.1, "2010-03": 0.1}),
+            ic_table(10.0, {"2010-01": 0.9, "2010-02": 0.9, "2010-03": 0.9}),
+            ic_table(100.0, {"2010-01": 0.1, "2010-02": 0.1}),
+        ],
+        required_months=THREE_MONTHS,
+    )
+    row = selection.candidates.loc[selection.candidates["alpha"] == 100.0].iloc[0]
+    assert bool(row["complete"]) is False
+    assert int(row["scored_months"]) == 2
+    assert int(row["requested_months"]) == 3
+    assert_summary_matches_reasons(selection)
+
+
+def test_an_unexpected_month_is_not_complete():
+    selection = models.select_alpha(
+        [
+            ic_table(1.0, {"2010-01": 0.3}),
+            ic_table(10.0, {"2010-01": 0.2}),
+            ic_table(100.0, {"2010-01": 0.2, "2010-02": 0.9}),
+        ],
+        required_months=ONE_MONTH,
+    )
+    row = selection.candidates.loc[selection.candidates["alpha"] == 100.0].iloc[0]
+    assert bool(row["complete"]) is False
+    assert int(row["scored_months"]) == 2
+    # The unrequested month cannot sneak into the mean either.
+    assert float(row["mean_ic"]) == pytest.approx(0.2)
+    assert_summary_matches_reasons(selection)
+
+
+def test_several_simultaneous_reasons_are_all_reported():
+    failures = models.typed_failures(
+        [
+            {
+                "model_id": "ridge_alpha_100",
+                "entry_month": pd.Timestamp("2010-03-01"),
+                "stage": models.STAGE_SPLIT,
+                "alpha": 100.0,
+                "experiment_id": EXPERIMENT,
+                "rule": "splits.no_eligible_training_month",
+                "detail": "d",
+            }
+        ]
+    )
+    selection = models.select_alpha(
+        [
+            ic_table(1.0, {"2010-01": 0.1, "2010-02": 0.1, "2010-03": 0.1}),
+            ic_table(10.0, {"2010-01": 0.2, "2010-02": 0.2, "2010-03": 0.2}),
+            models.typed_ic_table(
+                [
+                    *ic_rows(100.0, {"2010-01": 0.9}, observations=8),
+                    *ic_rows(100.0, {"2010-02": 0.9}),
+                    *ic_rows(100.0, {"2010-04": 0.9}),
+                ]
+            ),
+        ],
+        required_months=THREE_MONTHS,
+        failures=failures,
+    )
+    assert selection.selected is False
+    assert set(selection.withheld_reasons) == {
+        models.WITHHELD_INCOMPLETE_COHORT + "|alpha=100",
+        models.WITHHELD_INCOMPLETE_COVERAGE + "|alpha=100",
+        models.WITHHELD_FAILED_CANDIDATE + "|alpha=100",
+    }
+    row = selection.candidates.loc[selection.candidates["alpha"] == 100.0].iloc[0]
+    assert bool(row["complete"]) is False
+    assert int(row["failed_months"]) == 1
+    assert int(row["scored_months"]) == 3
+    assert_summary_matches_reasons(selection)
+
+
+def test_a_complete_candidate_set_reports_complete_and_selects():
+    selection = models.select_alpha(
+        [
+            ic_table(1.0, {"2010-01": 0.1, "2010-02": 0.1, "2010-03": 0.1}),
+            ic_table(10.0, {"2010-01": 0.2, "2010-02": 0.2, "2010-03": 0.2}),
+            ic_table(100.0, {"2010-01": 0.2, "2010-02": 0.2, "2010-03": 0.2}),
+        ],
+        required_months=THREE_MONTHS,
+    )
+    assert selection.selected is True
+    assert selection.alpha == 100.0
+    assert selection.candidates["complete"].all()
+    assert selection.candidates["failed_months"].sum() == 0
+    assert selection.withheld_reasons == ()
+    assert_summary_matches_reasons(selection)
+
+
+def test_a_failure_recorded_against_the_wrong_candidate_is_refused():
+    """A mislabelled failure could attach one candidate's defect to another."""
+    mislabelled = pd.DataFrame(
+        [
+            {
+                "model_id": "ridge_alpha_1",
+                "entry_month": pd.Timestamp("2010-01-01"),
+                "stage": models.STAGE_FIT,
+                "alpha": 100.0,
+                "experiment_id": EXPERIMENT,
+                "rule": "r",
+                "detail": "d",
+            }
+        ]
+    )
+    with pytest.raises(DataContractError, match="ambiguous_candidate_identity"):
+        models.select_alpha(
+            [ic_table(alpha, {"2010-01": 0.2}) for alpha in models.ALPHA_GRID],
+            required_months=ONE_MONTH,
+            failures=mislabelled,
+        )
